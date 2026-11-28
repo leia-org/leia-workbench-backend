@@ -181,4 +181,48 @@ describe('migrate-staged-replications', () => {
     expect(plan.blockingIssues[0].type).toBe('session-collision');
     await expect(executePlan(db, plan)).rejects.toThrow(/blocking issue/i);
   });
+
+  it('backfills explicit null stage fields and reuses a run with verified membership', async () => {
+    const replication = new ObjectId();
+    const stageId = deriveLegacyStageId(replication);
+    const leia = new ObjectId();
+    const run = new ObjectId();
+    const _id = new ObjectId();
+    const db = makeMockDb({
+      replications: [{ _id: replication, experiment: { stages: [{ id: stageId }], leias: [{ id: leia, stageId }] } }],
+      sessions: [{ _id, replication, leia, run, stageId: null, stageIndex: null, stageRunKey: null }],
+      activityruns: [{ _id: run, replication, stages: [{ stageId, stageIndex: 0, session: _id }] }],
+    });
+
+    const plan = await buildPlan(db);
+    expect(plan.blockingIssues).toEqual([]);
+    expect(plan.newActivityRuns).toHaveLength(0);
+    const [{ updateOne }] = plan.sessionOperations;
+    expect(updateOne.filter.stageId).toEqual({ $eq: null, $exists: true });
+    expect(updateOne.update.$set).toEqual({ run, stageId, stageIndex: 0, stageRunKey: `run:${run}:stage:${stageId}` });
+  });
+
+  it('blocks both an unmapped stage chain and a claimed run without membership', async () => {
+    const replication = new ObjectId();
+    const stageId = deriveLegacyStageId(replication);
+    const leia = new ObjectId();
+    const run = new ObjectId();
+    const db = makeMockDb({
+      replications: [{ _id: replication, experiment: { stages: [{ id: stageId }], leias: [{ id: leia, stageId }] } }],
+      sessions: [
+        { _id: new ObjectId(), replication, leia, finishedAt: new Date(), previousStageSession: new ObjectId() },
+        { _id: new ObjectId(), replication, leia, run, stageId, stageIndex: 0, stageRunKey: `run:${run}:stage:${stageId}` },
+      ],
+      activityruns: [{ _id: run, replication, stages: [] }],
+    });
+
+    const plan = await buildPlan(db);
+    expect(plan.blockingIssues.map((issue) => issue.reason)).toEqual([
+      'Legacy previous-stage chain needs an explicit ActivityRun mapping',
+      'Inconsistent ActivityRun stage membership',
+    ]);
+    await expect(executePlan(db, plan)).rejects.toThrow(/blocking issue/i);
+    expect(db.collections.replications.bulkWrite).not.toHaveBeenCalled();
+    expect(db.collections.activityruns.insertMany).not.toHaveBeenCalled();
+  });
 });

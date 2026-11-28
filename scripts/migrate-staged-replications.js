@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 const { ObjectId } = mongoose.Types;
 
@@ -17,6 +18,13 @@ export function deriveLegacyStageId(seed) {
 
 function leiaEntryId(entry) {
   return String(entry?.id ?? entry?._id ?? '');
+}
+
+function snapshotFilter(document, fields, prefix = '') {
+  return Object.fromEntries(fields.map((field) => [
+    `${prefix}${field}`,
+    Object.hasOwn(document, field) ? { $eq: document[field], $exists: true } : { $exists: false },
+  ]));
 }
 
 function normalizeLegacyOrchestration(orch, leias) {
@@ -214,51 +222,31 @@ export async function buildPlan(db, { skipTestSessions = false } = {}) {
       updateOne: {
         filter: {
           _id: rep._id,
-          $or: [
-            { 'experiment.stages': { $exists: false } },
-            { 'experiment.stages': { $size: 0 } },
-            { 'experiment.orchestration': { $exists: true } },
-            { 'experiment.leias.stageId': { $exists: false } },
-          ],
+          ...snapshotFilter(exp, ['stages', 'orchestration', 'leias'], 'experiment.'),
         },
         update,
       },
     });
   }
 
-  // Preflight: ensure at most one open participant session per (user, replication)
-  const openParticipantByUserRep = new Map();
-  for (const s of sessions) {
-    if (!s.isTest && s.finishedAt == null && s.user != null) {
-      if (!repById.has(String(s.replication))) continue;
-      const key = `${String(s.user)}:${String(s.replication)}`;
-      const list = openParticipantByUserRep.get(key) || [];
-      list.push(String(s._id));
-      openParticipantByUserRep.set(key, list);
-    }
-  }
-  for (const [key, sessionIds] of openParticipantByUserRep.entries()) {
-    if (sessionIds.length > 1) {
-      blockingIssues.push({
-        type: 'session-collision',
-        id: key,
-        reason: `Multiple open participant sessions (${sessionIds.join(', ')}) violate ActivityRun unique open-run index`,
-      });
-    }
-  }
-
-  const runBySessionId = new Map();
-  const runById = new Map();
+  const membershipBySessionId = new Map();
+  const openRunsByUserRep = new Set();
   for (const run of existingRuns) {
-    runById.set(String(run._id), run);
+    if (!run.isTest && run.finishedAt == null) {
+      openRunsByUserRep.add(`${String(run.user ?? null)}:${String(run.replication)}`);
+    }
     for (const stageEntry of run.stages || []) {
       if (stageEntry?.session) {
-        runBySessionId.set(String(stageEntry.session), run);
+        const sessionId = String(stageEntry.session);
+        if (membershipBySessionId.has(sessionId)) {
+          blockingIssues.push({ type: 'session', id: sessionId, reason: 'Duplicate ActivityRun stage membership' });
+        }
+        membershipBySessionId.set(sessionId, { run, stageEntry });
       }
     }
   }
 
-  const seenStageRunKeys = new Set();
+  const seenStageRunKeys = new Map();
   for (const s of sessions) {
     if (s.stageRunKey) {
       if (seenStageRunKeys.has(s.stageRunKey)) {
@@ -268,7 +256,7 @@ export async function buildPlan(db, { skipTestSessions = false } = {}) {
           reason: `Duplicate stageRunKey detected: ${s.stageRunKey}`,
         });
       }
-      seenStageRunKeys.add(s.stageRunKey);
+      seenStageRunKeys.set(s.stageRunKey, String(s._id));
     }
   }
 
@@ -279,19 +267,6 @@ export async function buildPlan(db, { skipTestSessions = false } = {}) {
     const sessionId = String(s._id);
     if (skipTestSessions && s.isTest) {
       sessionStats.skippedTestSessions += 1;
-      continue;
-    }
-
-    const alreadyMigrated =
-      s.run != null &&
-      typeof s.stageId === 'string' &&
-      s.stageId.length > 0 &&
-      typeof s.stageIndex === 'number' &&
-      typeof s.stageRunKey === 'string' &&
-      s.stageRunKey.length > 0;
-
-    if (alreadyMigrated) {
-      sessionStats.alreadyMigrated += 1;
       continue;
     }
 
@@ -310,28 +285,69 @@ export async function buildPlan(db, { skipTestSessions = false } = {}) {
       continue;
     }
 
-    const repLeias = rep.experiment?.leias || [];
-    if (!repLeias.some((entry) => leiaEntryId(entry) === String(s.leia))) {
+    const leia = (rep.experiment?.leias || []).find((entry) => leiaEntryId(entry) === String(s.leia));
+    if (!leia) {
       warnings.sessionsMissingLeiaInReplication.push(sessionId);
+      blockingIssues.push({ type: 'session', id: sessionId, reason: 'Session LEIA is missing from its replication' });
+      continue;
     }
 
-    let stageIndex =
-      typeof s.stageId === 'string'
-        ? stages.findIndex((stage) => stage.id === s.stageId)
-        : -1;
-    if (stageIndex < 0) stageIndex = 0;
+    const stageIndex = stages.findIndex((stage) => stage.id === (leia.stageId || (stages.length === 1 ? stages[0].id : null)));
+    if (stageIndex < 0 || (s.stageId && s.stageId !== stages[stageIndex].id)) {
+      blockingIssues.push({ type: 'session', id: sessionId, reason: 'Cannot determine a consistent stage for the session LEIA' });
+      continue;
+    }
     const stageId = stages[stageIndex].id;
 
-    let run = runBySessionId.get(sessionId);
-    if (!run && s.run) {
-      run = runById.get(String(s.run));
+    const membership = membershipBySessionId.get(sessionId);
+    const run = membership?.run;
+    if ((s.run != null && String(s.run) !== String(run?._id)) ||
+        (run && (
+          String(run.replication) !== String(s.replication) ||
+          String(run.user ?? null) !== String(s.user ?? null) ||
+          Boolean(run.isTest) !== Boolean(s.isTest) ||
+          membership.stageEntry.stageId !== stageId ||
+          membership.stageEntry.stageIndex !== stageIndex
+        ))) {
+      blockingIssues.push({ type: 'session', id: sessionId, reason: 'Inconsistent ActivityRun stage membership' });
+      continue;
+    }
+    const previousStageRun = membershipBySessionId.get(String(s.previousStageSession))?.run;
+    if ((!run && stages.length > 1) || (s.previousStageSession != null &&
+        (!run || String(previousStageRun?._id) !== String(run._id)))) {
+      blockingIssues.push({ type: 'session', id: sessionId, reason: 'Legacy previous-stage chain needs an explicit ActivityRun mapping' });
+      continue;
+    }
+    if (run && s.run == null && stages.length === 1 && (
+      !isDeepStrictEqual(run.startedAt, s.startedAt || s._id.getTimestamp()) ||
+      !isDeepStrictEqual(run.finishedAt, s.finishedAt ?? null) ||
+      !isDeepStrictEqual(run.dataUsage ?? null, s.dataUsage ?? null)
+    )) {
+      blockingIssues.push({ type: 'session', id: sessionId, reason: 'Existing unlinked ActivityRun differs from the session state' });
+      continue;
     }
 
-    let runId;
-    if (run) {
-      runId = run._id;
-    } else {
-      runId = new ObjectId();
+    const runId = run?._id ?? new ObjectId();
+    const stageRunKey = `run:${String(runId)}:stage:${stageId}`;
+    if (s.run != null && s.stageId === stageId && s.stageIndex === stageIndex && s.stageRunKey === stageRunKey) {
+      sessionStats.alreadyMigrated += 1;
+      continue;
+    }
+    if (seenStageRunKeys.has(stageRunKey) && seenStageRunKeys.get(stageRunKey) !== sessionId) {
+      blockingIssues.push({ type: 'session', id: sessionId, reason: `Generated stageRunKey collides with existing session: ${stageRunKey}` });
+      continue;
+    }
+    seenStageRunKeys.set(stageRunKey, sessionId);
+
+    if (!run) {
+      if (!s.isTest && s.finishedAt == null) {
+        const key = `${String(s.user ?? null)}:${String(s.replication)}`;
+        if (openRunsByUserRep.has(key)) {
+          blockingIssues.push({ type: 'session-collision', id: sessionId, reason: 'An open ActivityRun already exists for this user and replication' });
+          continue;
+        }
+        openRunsByUserRep.add(key);
+      }
       const newRun = {
         _id: runId,
         ...(s.user ? { user: s.user } : {}),
@@ -348,17 +364,6 @@ export async function buildPlan(db, { skipTestSessions = false } = {}) {
       if (s.dataUsage) sessionStats.runsCarryingDataUsage += 1;
     }
 
-    const stageRunKey = s.stageRunKey || `run:${String(runId)}:stage:${stageId}`;
-    if (!s.stageRunKey && seenStageRunKeys.has(stageRunKey)) {
-      blockingIssues.push({
-        type: 'session',
-        id: sessionId,
-        reason: `Generated stageRunKey collides with existing session: ${stageRunKey}`,
-      });
-      continue;
-    }
-    seenStageRunKeys.add(stageRunKey);
-
     sessionStats.toBackfill += 1;
     if (s.isTest) sessionStats.backfillTest += 1;
     else sessionStats.backfillParticipant += 1;
@@ -367,13 +372,10 @@ export async function buildPlan(db, { skipTestSessions = false } = {}) {
       updateOne: {
         filter: {
           _id: s._id,
-          $or: [
-            { run: { $exists: false } },
-            { run: null },
-            { stageId: { $exists: false } },
-            { stageIndex: { $exists: false } },
-            { stageRunKey: { $exists: false } },
-          ],
+          ...snapshotFilter(s, [
+            'run', 'stageId', 'stageIndex', 'stageRunKey', 'previousStageSession',
+            'user', 'replication', 'leia', 'isTest', 'startedAt', 'finishedAt', 'dataUsage',
+          ]),
         },
         update: {
           $set: {
@@ -411,6 +413,11 @@ export async function executePlan(db, plan) {
           .collection('replications')
           .bulkWrite(plan.replicationOperations, { ordered: true })
       : { matchedCount: 0, modifiedCount: 0 };
+  if (repResult.matchedCount !== plan.replicationOperations.length) {
+    throw new Error(
+      `Only ${repResult.matchedCount} of ${plan.replicationOperations.length} planned replications matched. Pause replication writes and rerun the dry run.`
+    );
+  }
 
   const runsResult =
     plan.newActivityRuns.length > 0
@@ -425,6 +432,11 @@ export async function executePlan(db, plan) {
           .collection('sessions')
           .bulkWrite(plan.sessionOperations, { ordered: true })
       : { matchedCount: 0, modifiedCount: 0 };
+  if (sessionResult.matchedCount !== plan.sessionOperations.length) {
+    throw new Error(
+      `Only ${sessionResult.matchedCount} of ${plan.sessionOperations.length} planned sessions matched. Pause session writes and rerun the dry run.`
+    );
+  }
 
   return { repResult, runsResult, sessionResult };
 }
