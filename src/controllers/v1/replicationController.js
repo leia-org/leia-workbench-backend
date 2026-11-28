@@ -11,6 +11,9 @@ import {
   updateReplicationLeiaRunnerConfigurationValidator,
   updateReplicationFormValidator,
   updateSessionScoreValidator,
+  updateStagePreviousConversationValidator,
+  updateLeiaPreviousStageViewValidator,
+  updateDataUsageValidator,
 } from '../../validators/v1/replicationValidator.js';
 
 
@@ -36,6 +39,18 @@ export const getReplicationById = async (req, res, next) => {
     res.json(replication);
   } catch (err) {
     next(err);
+  }
+};
+
+export const updateDataUsage = async (req, res, next) => {
+  try {
+    if (!req.canManageReplication) {
+      return res.status(403).json({ error: 'Only the replication owner or an administrator can change data usage settings' });
+    }
+    const { dataUsageConfig } = await updateDataUsageValidator.validateAsync(req.body);
+    res.json(await ReplicationService.updateDataUsage(req.params.id, dataUsageConfig));
+  } catch (error) {
+    next(error);
   }
 };
 
@@ -252,6 +267,40 @@ export const toggleShowSolution = async (req, res, next) => {
   try {
     const { id, leiaId } = req.params;
     const updatedReplication = await ReplicationService.toggleShowSolution(id, leiaId);
+    res.json(updatedReplication);
+  } catch (err) {
+    next(err);
+  }
+};
+
+export const updateStagePreviousConversation = async (req, res, next) => {
+  try {
+    const { id, stageId } = req.params;
+    const value = await updateStagePreviousConversationValidator.validateAsync(req.body, {
+      abortEarly: false,
+    });
+    const updatedReplication = await ReplicationService.updateStagePreviousConversation(
+      id,
+      stageId,
+      value
+    );
+    res.json(updatedReplication);
+  } catch (err) {
+    next(err);
+  }
+};
+
+export const updateLeiaPreviousStageView = async (req, res, next) => {
+  try {
+    const { id, leiaId } = req.params;
+    const value = await updateLeiaPreviousStageViewValidator.validateAsync(req.body, {
+      abortEarly: false,
+    });
+    const updatedReplication = await ReplicationService.updateLeiaPreviousStageView(
+      id,
+      leiaId,
+      value
+    );
     res.json(updatedReplication);
   } catch (err) {
     next(err);

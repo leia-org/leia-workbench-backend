@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 vi.mock('../src/models/Session.js', () => ({ default: {} }));
 vi.mock('../src/models/ActivityRun.js', () => ({ default: {} }));
 vi.mock('../src/repositories/v1/SessionRepository.js', () => ({
-  default: { findById: vi.fn(), createStageOnce: vi.fn(), findLatestStageSession: vi.fn() },
+  default: { findById: vi.fn(), createStageOnce: vi.fn() },
 }));
 vi.mock('../src/services/v1/ActivityRunService.js', () => ({
   default: {
@@ -20,9 +20,7 @@ vi.mock('../src/services/v1/LukeService.js', () => ({
 vi.mock('../src/services/v1/SessionService.js', () => ({
   default: {
     findById: vi.fn(),
-    finish: vi.fn(),
     finishStage: vi.fn(),
-    saveResultAndFinish: vi.fn(),
     saveEvaluationAndScore: vi.fn(),
     updateIsRunnerInitialized: vi.fn(),
     updateMultiLeiaState: vi.fn(),
@@ -196,8 +194,13 @@ describe('staged activity runtime guards & ActivityRun behavior', () => {
 
     const visibleData = await InteractionService.getSessionData('sess-1');
     expect(visibleData.session.runId).toBe('run-1');
+    expect(visibleData.session.stagePlan).toEqual([
+      { askSolution: true, mode: 'conversation' },
+      { askSolution: true, mode: 'conversation' },
+    ]);
     expect(visibleData.session.evaluation).toBe('Detailed feedback');
     expect(visibleData.session.score).toBe(8);
+    expect(visibleData.session.spectateUrl).toBeUndefined();
     expect(visibleData.leia.showReferenceSolution).toBe(true);
     expect(visibleData.leia.requiresConversationForNextStage).toBe(true);
     await expect(InteractionService.getSolutionAndFormat('sess-1')).resolves.toEqual({
@@ -253,7 +256,9 @@ describe('staged activity runtime guards & ActivityRun behavior', () => {
     // Flush microtasks for background evaluation promise.
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(RunnerService.getEvaluationAndScore).toHaveBeenCalledWith('sess-bg', 'Student answer');
-    expect(SessionService.saveEvaluationAndScore).toHaveBeenCalledWith('sess-bg', 'Good work', 9);
+    expect(SessionService.saveEvaluationAndScore).toHaveBeenCalledWith('sess-bg', 'Good work', 9, {
+      emitToSessionRoom: false,
+    });
   });
 
   test('does not expose tool widgets in MultiLEIA sessions', async () => {
@@ -270,6 +275,31 @@ describe('staged activity runtime guards & ActivityRun behavior', () => {
 
     const data = await InteractionService.getSessionData('sess-2');
     expect(data.leia.lukeConfig).toBeUndefined();
+  });
+
+  test('leaves varying phases undecided until a single-LEIA stage is assigned', async () => {
+    const replication = buildStagedReplication();
+    replication.experiment.stages[1].orchestration.mode = 'single';
+    replication.experiment.leias[2].configuration.mode = 'transcription';
+    ReplicationService.findById.mockResolvedValue(replication);
+    const session = {
+      id: 'sess-1',
+      replication: 'rep-1',
+      stageId: 's1',
+      leia: { equals: (other) => other === 'l1', toString: () => 'l1' },
+    };
+    SessionService.findById.mockResolvedValue(session);
+    const first = await InteractionService.getSessionData('sess-1');
+    expect(first.session.stagePlan[1]).toEqual({ askSolution: null, mode: null });
+
+    SessionService.findById.mockResolvedValue({
+      ...session,
+      id: 'sess-2',
+      stageId: 's2',
+      leia: { equals: (other) => other === 'l3', toString: () => 'l3' },
+    });
+    const second = await InteractionService.getSessionData('sess-2');
+    expect(second.session.stagePlan[1]).toEqual({ askSolution: false, mode: 'transcription' });
   });
 
   test('rejects finishing with 0 messages when a later stage consumes conversation, unless timer expired', async () => {
@@ -300,6 +330,48 @@ describe('staged activity runtime guards & ActivityRun behavior', () => {
     const finished = await InteractionService.finishSession('sess-1');
     expect(finished.finishedAt).toBeInstanceOf(Date);
     expect(LukeService.flushSessionHistory).toHaveBeenCalledWith('sess-1');
+  });
+
+  test('allows finishing a transcription stage with 0 session messages when its transcription has chat messages, and sets requiresConversationForNextStage to false', async () => {
+    const transcriptionRep = buildStagedReplication();
+    transcriptionRep.experiment.leias[0].configuration = {
+      ...transcriptionRep.experiment.leias[0].configuration,
+      mode: 'transcription',
+      data: {
+        messages: [{ text: 'Prepared transcript message', timestamp: '2026-11-25T10:00:00Z', isLeia: false }],
+      },
+    };
+    const transcriptionSession = {
+      id: 'sess-t1',
+      run: 'run-1',
+      replication: 'rep-1',
+      stageId: 's1',
+      leia: { equals: (other) => String(other) === 'l1', toString: () => 'l1' },
+      startedAt: new Date(),
+      messages: [],
+      conversationDynamicsState: { stoppingCondition: { satisfied: true } },
+    };
+    ReplicationService.findById.mockResolvedValue(transcriptionRep);
+    ReplicationService.findLeia.mockResolvedValue(transcriptionRep.experiment.leias[0]);
+    SessionService.findById.mockResolvedValue(transcriptionSession);
+
+    const sessionData = await InteractionService.getSessionData('sess-t1');
+    expect(sessionData.leia.requiresConversationForNextStage).toBe(false);
+
+    SessionService.finishStage.mockResolvedValue({ ...transcriptionSession, finishedAt: new Date() });
+    const finished = await InteractionService.finishSession('sess-t1');
+    expect(finished.finishedAt).toBeInstanceOf(Date);
+
+    // Empty transcription is still rejected when a later stage consumes its conversation.
+    const emptyTranscriptionRep = buildStagedReplication();
+    emptyTranscriptionRep.experiment.leias[0].configuration = {
+      ...emptyTranscriptionRep.experiment.leias[0].configuration,
+      mode: 'transcription',
+      data: { messages: [] },
+    };
+    ReplicationService.findById.mockResolvedValue(emptyTranscriptionRep);
+    ReplicationService.findLeia.mockResolvedValue(emptyTranscriptionRep.experiment.leias[0]);
+    await expect(InteractionService.finishSession('sess-t1')).rejects.toMatchObject({ statusCode: 400 });
   });
 
   test('allows continuing to the next stage inside an open ActivityRun even when replication.isActive is false', async () => {
@@ -353,7 +425,16 @@ describe('staged activity runtime guards & ActivityRun behavior', () => {
     ReplicationService.findLeia.mockResolvedValue(buildStagedReplication().experiment.leias[1]);
     SessionService.finishStage.mockResolvedValue({ ...finalSession, finishedAt });
 
-    await InteractionService.finishSession('sess-2');
+    const finished = await InteractionService.finishSession('sess-2');
     expect(ActivityRunService.markFinished).toHaveBeenCalledWith('run-1', finishedAt);
+    expect(finished.spectateUrl).toBe('http://spectate');
+
+    SessionService.findById.mockResolvedValue({
+      ...finalSession,
+      leia: { equals: (other) => String(other) === 'l2', toString: () => 'l2' },
+      finishedAt,
+    });
+    const reloaded = await InteractionService.getSessionData('sess-2');
+    expect(reloaded.session.spectateUrl).toBe('http://spectate');
   });
 });

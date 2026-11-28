@@ -3,11 +3,13 @@ import SessionRepository from '../../repositories/v1/SessionRepository.js';
 import ManagerService from './ManagerService.js';
 import { initializeExperiment } from '../../utils/entity.js';
 import {
+  PREVIOUS_STAGE_VIEW_AVAILABILITIES,
   activityError,
   activityFlows,
   getSolutionRequirementForLeia,
   getStageProblemLeia,
   getStagesRequiringSolution,
+  stageHasAskSolutionEnabled,
 } from '../../utils/activityStages.js';
 import {
   collectRubricCsvColumns,
@@ -58,6 +60,14 @@ function validateMultiLeiaProcesses(experiment) {
 }
 
 class ReplicationService {
+  async updateDataUsage(id, config) {
+    return await ReplicationRepository.update(id, {
+      dataUsageConfig: {
+        ...config,
+        conversationAutomatedRemoval: config.dataUsageConsentRequired && config.conversationAutomatedRemoval,
+      },
+    });
+  }
   // READ METHODS
 
   async findAll(lastReplicationId, text) {
@@ -99,11 +109,35 @@ class ReplicationService {
   }
   // WRITE METHODS
 
+  _validateExperimentForReplication(experiment) {
+    if (!experiment) {
+      const error = new Error('Experiment not found');
+      error.statusCode = 404;
+      throw error;
+    }
+    for (const flow of activityFlows(experiment)) {
+      if (flow.orchestration?.mode !== 'multi') continue;
+      const leias = flow.leias || [];
+      if (leias.length < 2) {
+        const error = new Error('MultiLEIA requires at least two LEIAs');
+        error.statusCode = 400;
+        throw error;
+      }
+      if (leias.some((entry) => entry.configuration?.mode === 'transcription')) {
+        const error = new Error('MultiLEIA currently supports standard text mode only');
+        error.statusCode = 400;
+        throw error;
+      }
+      validateMultiLeiaProcesses(flow);
+    }
+  }
+
   async create(replicationData, authorization, apiKeyRequesterId) {
     const experiment = await ManagerService.findExperimentById(
       replicationData.experiment,
       authorization
     );
+    this._validateExperimentForReplication(experiment);
     const defaultApiKey = await this.getDefaultApiKey(authorization);
     let initializedDefaultApiKey = defaultApiKey;
     let providerDriver = 'default';
@@ -231,6 +265,7 @@ class ReplicationService {
       throw error;
     }
     const experiment = await ManagerService.findExperimentById(experimentId, authorization);
+    this._validateExperimentForReplication(experiment);
     const initializedExperiment = initializeExperiment(experiment);
     return await ReplicationRepository.update(id, { initializedExperiment });
   }
@@ -246,10 +281,6 @@ class ReplicationService {
       }
     }
     return await ReplicationRepository.updateLeiaRunnerConfiguration(id, leiaId, runnerConfiguration);
-  }
-
-  async getAndIncrementNextLeia(id) {
-    return await ReplicationRepository.getAndIncrementNextLeia(id);
   }
 
   async recordStageAssignment(replicationId, leiaId) {
@@ -437,6 +468,184 @@ class ReplicationService {
     return await ReplicationRepository.updateShowSolution(id, leiaId, showSolutionStatus);
   }
 
+  _resolvePreviousStageResourceUpdate(
+    replication,
+    stageIndex,
+    existingConfig,
+    incoming,
+    { label, requireAskSolution = false }
+  ) {
+    const stages = replication.experiment.stages;
+    const existing = existingConfig || {};
+    const nextAvailability =
+      incoming.availability !== undefined
+        ? incoming.availability
+        : PREVIOUS_STAGE_VIEW_AVAILABILITIES.includes(existing.availability)
+          ? existing.availability
+          : 'both';
+    if (!PREVIOUS_STAGE_VIEW_AVAILABILITIES.includes(nextAvailability)) {
+      throw activityError("Invalid availability. Expected 'chat', 'editor', or 'both'", 400);
+    }
+
+    const nextSourceStageId =
+      incoming.sourceStageId !== undefined ? incoming.sourceStageId : (existing.sourceStageId ?? null);
+
+    let sourceStage = null;
+    let sourceIndex = -1;
+    if (nextSourceStageId !== null) {
+      sourceIndex = stages.findIndex((stage) => stage.id === nextSourceStageId);
+      if (sourceIndex === -1 || !(sourceIndex < stageIndex)) {
+        throw activityError(`The source stage for previous ${label} must be an earlier stage`, 400);
+      }
+      sourceStage = stages[sourceIndex];
+    }
+
+    const enabled = Boolean(incoming.enabled);
+    if (enabled && !nextSourceStageId) {
+      throw activityError(`Select an earlier stage for the previous ${label}`, 400);
+    }
+
+    if (enabled && requireAskSolution && !stageHasAskSolutionEnabled(replication.experiment, sourceStage)) {
+      throw activityError(
+        `Stage ${sourceIndex + 1} must have "Ask for student solution" enabled to show its submitted solution`,
+        400
+      );
+    }
+
+    return {
+      enabled,
+      sourceStageId: nextSourceStageId,
+      availability: nextAvailability,
+    };
+  }
+
+  async updateStagePreviousConversation(id, stageId, { enabled, sourceStageId, availability } = {}) {
+    const replication = await ReplicationRepository.findById(id);
+    if (!replication) {
+      throw activityError('Replication not found', 404);
+    }
+
+    const stages = replication.experiment?.stages;
+    if (!Array.isArray(stages)) {
+      throw activityError('Stage not found', 404);
+    }
+
+    const stageIndex = stages.findIndex((stage) => stage.id === stageId);
+    if (stageIndex === -1) {
+      throw activityError('Stage not found', 404);
+    }
+
+    if (stageIndex === 0) {
+      throw activityError('Previous conversation is only available for stages after the first stage', 400);
+    }
+
+    const resolved = this._resolvePreviousStageResourceUpdate(
+      replication,
+      stageIndex,
+      stages[stageIndex].previousConversation,
+      { enabled, sourceStageId, availability },
+      { label: 'conversation' }
+    );
+
+    return await ReplicationRepository.updateStagePreviousConversation(id, stageId, resolved);
+  }
+
+  async updateLeiaPreviousStageView(
+    id,
+    leiaId,
+    { previousConversation, previousSubmittedSolution, applyToStage = false } = {}
+  ) {
+    const replication = await ReplicationRepository.findById(id);
+    if (!replication) {
+      throw activityError('Replication not found', 404);
+    }
+
+    const leia = replication.experiment?.leias?.find(
+      (entry) => String(entry.id) === String(leiaId)
+    );
+    if (!leia) {
+      throw activityError('Leia not found', 404);
+    }
+
+    const stages = replication.experiment?.stages;
+    if (!Array.isArray(stages) || !leia.stageId) {
+      throw activityError('Previous stage view is only available for multi-stage activities', 400);
+    }
+
+    const stageIndex = stages.findIndex((stage) => stage.id === leia.stageId);
+    if (stageIndex === -1) {
+      throw activityError('Stage not found', 404);
+    }
+
+    if (stageIndex === 0) {
+      throw activityError(
+        'Previous stage view is only available for stages after the first stage',
+        400
+      );
+    }
+
+    const stage = stages[stageIndex];
+    const isMulti = stage.orchestration?.mode === 'multi';
+    if (isMulti) {
+      const problemLeia = getStageProblemLeia(replication.experiment, stage);
+      if (problemLeia && String(problemLeia.id) !== String(leia.id)) {
+        throw activityError(
+          'Configure previous stage view settings on the shared problem LEIA for MultiLEIA stages',
+          400
+        );
+      }
+    }
+
+    const existingPrevConv =
+      leia.configuration?.previousConversation !== undefined
+        ? leia.configuration.previousConversation
+        : stage.previousConversation;
+    const existingPrevSol =
+      leia.configuration?.previousSubmittedSolution !== undefined
+        ? leia.configuration.previousSubmittedSolution
+        : stage.previousSubmittedSolution;
+
+    const updates = {};
+    if (previousConversation !== undefined) {
+      updates.previousConversation = this._resolvePreviousStageResourceUpdate(
+        replication,
+        stageIndex,
+        existingPrevConv,
+        previousConversation,
+        { label: 'conversation' }
+      );
+    }
+
+    if (previousSubmittedSolution !== undefined) {
+      updates.previousSubmittedSolution = this._resolvePreviousStageResourceUpdate(
+        replication,
+        stageIndex,
+        existingPrevSol,
+        previousSubmittedSolution,
+        { label: 'submitted solution', requireAskSolution: true }
+      );
+    }
+
+    const finalPrevConv = updates.previousConversation ?? existingPrevConv;
+    const finalPrevSol = updates.previousSubmittedSolution ?? existingPrevSol;
+    if (
+      finalPrevConv?.enabled &&
+      finalPrevSol?.enabled &&
+      finalPrevConv.sourceStageId !== finalPrevSol.sourceStageId
+    ) {
+      throw activityError(
+        'Conversation and submitted solution buttons must use the same source stage',
+        400
+      );
+    }
+
+    if (applyToStage && !isMulti) {
+      return await ReplicationRepository.updateStageLeiasPreviousStageView(id, stage.id, updates);
+    }
+
+    return await ReplicationRepository.updateLeiaPreviousStageView(id, leiaId, updates);
+  }
+
   async getConversations(id) {
     const [replication, sessions] = await Promise.all([
       ReplicationRepository.findById(id),
@@ -464,10 +673,11 @@ class ReplicationService {
   }
 
   async getConversationsCSV(id) {
-    const [replication, sessions] = await Promise.all([
+    const [replication, storedSessions] = await Promise.all([
       ReplicationRepository.findById(id),
       SessionRepository.findByReplicationAndPopulateMessages(id),
     ]);
+    const sessions = storedSessions.filter((session) => session.dataUsage?.consentStatus !== 'declined');
     const stages = replication?.experiment?.stages || [];
     const stageIndexById = new Map(stages.map(({ id: stageId }, index) => [stageId, index]));
     const leiaNameById = new Map();

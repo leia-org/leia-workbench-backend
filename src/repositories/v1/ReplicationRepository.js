@@ -192,6 +192,42 @@ class ReplicationRepository {
     );
   }
 
+  async updateStagePreviousConversation(id, stageId, previousConversation) {
+    return await Replication.findOneAndUpdate(
+      { _id: id, 'experiment.stages.id': stageId },
+      { $set: { 'experiment.stages.$.previousConversation': previousConversation } },
+      { new: true }
+    );
+  }
+
+  async updateLeiaPreviousStageView(id, leiaId, fields) {
+    const update = {};
+    for (const [key, value] of Object.entries(fields)) {
+      if (value !== undefined) {
+        update[`experiment.leias.$.configuration.${key}`] = value;
+      }
+    }
+    return await Replication.findOneAndUpdate(
+      { _id: id, 'experiment.leias.id': leiaId },
+      { $set: update },
+      { new: true }
+    );
+  }
+
+  async updateStageLeiasPreviousStageView(id, stageId, fields) {
+    const update = {};
+    for (const [key, value] of Object.entries(fields)) {
+      if (value !== undefined) {
+        update[`experiment.leias.$[leia].configuration.${key}`] = value;
+      }
+    }
+    return await Replication.findByIdAndUpdate(
+      id,
+      { $set: update },
+      { new: true, arrayFilters: [{ 'leia.stageId': stageId }] }
+    );
+  }
+
   async incrementLeiaSessionCount(id, leiaId) {
     return await Replication.findOneAndUpdate(
       { _id: id, 'experiment.leias.id': leiaId },
@@ -206,29 +242,6 @@ class ReplicationRepository {
       { $inc: { 'experiment.leias.$.sessionCount': -1 } },
       { new: true }
     );
-  }
-
-  async getAndIncrementNextLeia(id) {
-    const replication = await Replication.findById(id, {
-      'experiment.leias.id': 1,
-      'experiment.leias.sessionCount': 1,
-    });
-    if (!replication) {
-      throw new Error('Replication not found');
-    }
-    const leias = replication.experiment?.leias;
-    if (!leias || leias.length === 0) {
-      throw new Error('No leias found in the replication experiment');
-    }
-
-    // Find leia with the least session count
-    const nextLeia = leias.reduce((prev, current) => {
-      return prev.sessionCount < current.sessionCount ? prev : current;
-    });
-
-    await this.incrementLeiaSessionCount(id, nextLeia.id);
-
-    return nextLeia.id;
   }
 }
 

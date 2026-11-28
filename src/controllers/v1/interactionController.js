@@ -9,6 +9,7 @@ import {
   saveResultAndFinishSessionValidator,
   startTestSessionValidator,
   saveDraftValidator,
+  dataUsageConsentValidator,
 } from '../../validators/v1/interactionValidator.js';
 
 export const getConversationDynamics = async (req, res, next) => {
@@ -26,12 +27,19 @@ export const startSession = async (req, res, next) => {
   }
 };
 
+export const recordDataUsageConsent = async (req, res, next) => {
+  try {
+    const { accepted } = await dataUsageConsentValidator.validateAsync(req.body);
+    res.json(await InteractionService.recordDataUsageConsent(req.params.sessionId, accepted));
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const startTestSession = async (req, res, next) => {
   try {
-    const { replicationId, leiaId, multiLeia, staged } = await startTestSessionValidator.validateAsync(req.body);
-    const sessionId = staged
-      ? await InteractionService.startTestSession(replicationId, leiaId, multiLeia, staged)
-      : await InteractionService.startTestSession(replicationId, leiaId, multiLeia);
+    const { replicationId } = await startTestSessionValidator.validateAsync(req.body);
+    const sessionId = await InteractionService.startTestSession(replicationId);
     res.status(201).json({ sessionId });
   } catch (error) {
     next(error);
@@ -197,6 +205,28 @@ export const getSolution = async (req, res, next) => {
     const { sessionId } = req.params;
     const solution = await InteractionService.getSolutionAndFormat(sessionId);
     res.json(solution);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getPreviousStageConversation = async (req, res, next) => {
+  try {
+    const { sessionId } = req.params;
+    const view = typeof req.query.view === 'string' ? req.query.view : undefined;
+    const data = await InteractionService.getPreviousStageConversation(sessionId, { view });
+    res.json(data);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getPreviousStageSubmittedSolution = async (req, res, next) => {
+  try {
+    const { sessionId } = req.params;
+    const view = typeof req.query.view === 'string' ? req.query.view : undefined;
+    const data = await InteractionService.getPreviousStageSubmittedSolution(sessionId, { view });
+    res.json(data);
   } catch (error) {
     next(error);
   }

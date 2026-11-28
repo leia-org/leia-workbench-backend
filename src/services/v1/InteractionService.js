@@ -12,20 +12,39 @@ import { emitToReplication, emitToSession } from '../../socket/index.js';
 import TestRunService, { hasCodeEditorWidget } from './TestRunService.js';
 import { isTestRunsPreviewEnabled } from '../../config/testRuns.js';
 import logger from '../../utils/logger.js';
-import mongoose from 'mongoose';
 import { randomInt, randomUUID } from 'crypto';
 import SessionRepository from '../../repositories/v1/SessionRepository.js';
-import { resolvePreviousStageOutputs, resolveStageLeias } from './ActivityStageService.js';
+import {
+  resolvePreviousStageOutputs,
+  resolveSourceStageSession,
+  resolveStageLeias,
+} from './ActivityStageService.js';
 import {
   activityError,
   activityFlows,
   getConversationRequirementForLeia,
+  getLeiaPreviousConversationConfig,
+  getLeiaPreviousSubmittedSolutionConfig,
   getStageOutputSourcesMap,
+  getStageProblemLeia,
+  hasTranscriptionMessages,
+  publicPreviousConversationConfig,
+  publicPreviousSubmittedSolutionConfig,
   referencePattern,
   stageExperiment,
   stageProgress,
 } from '../../utils/activityStages.js';
-import { resolveEvaluationMode } from '../../utils/rubricEvaluation.js';
+import {
+  resolveEvaluationMode,
+  shouldShowEvaluationToParticipant,
+} from '../../utils/rubricEvaluation.js';
+import {
+  assertConsentDecided,
+  captureDataUsage,
+  conversationRemovalTime,
+  isConsentPending,
+  shouldRemoveConversation,
+} from '../../utils/dataUsage.js';
 
 const stageInitializations = new Map();
 const TIMER_EXPIRY_GRACE_MS = 5000;
@@ -38,6 +57,13 @@ function isSessionTimerExpired(session, replication) {
   const startedMs = new Date(session.startedAt).getTime();
   if (Number.isNaN(startedMs)) return false;
   return Date.now() + TIMER_EXPIRY_GRACE_MS >= startedMs + durationSeconds * 1000;
+}
+
+function requireStagedActivity(experiment) {
+  if (!Array.isArray(experiment?.stages) || experiment.stages.length === 0) {
+    throw activityError('Invalid activity stages');
+  }
+  return activityFlows(experiment);
 }
 
 // Applies the problem's per-tool authoring to the tool schemas the client
@@ -59,7 +85,6 @@ function stripSupervisorFields(session) {
   delete data.supervisorFlags;
   delete data.supervisorState;
   delete data.conversationDynamicsState;
-  delete data.previousStageSession;
   delete data.sourceStageIds;
   delete data.stageRunKey;
   return data;
@@ -146,6 +171,27 @@ function chooseStageLeia(entries) {
   return candidates[randomInt(candidates.length)];
 }
 
+function publicStagePlan(replication, session) {
+  const { experiment } = replication;
+  return experiment.stages.map((stage) => {
+    const flow = stageExperiment(experiment, stage);
+    const scope = { experiment: flow };
+    const assignedLeia = stage.id === session.stageId &&
+      flow.leias.find((entry) => String(entry.id) === String(session.leia));
+    const candidates = assignedLeia ? [assignedLeia] : isMultiLeiaEnabled(scope)
+      ? [getProblemLeia(scope)]
+      : flow.leias;
+    const submissions = new Set(candidates.map((entry) => Boolean(entry?.configuration?.askSolution)));
+    const modes = new Set(candidates.map((entry) =>
+      entry?.configuration?.mode === 'transcription' ? 'transcription' : 'conversation'
+    ));
+    return {
+      askSolution: submissions.size === 1 ? [...submissions][0] : null,
+      mode: modes.size === 1 ? [...modes][0] : null,
+    };
+  });
+}
+
 function buildMultiLeiaPayload(replication, session) {
   if (session?.interactionMode !== 'multi') return null;
   const orchestration = replication?.experiment?.orchestration || {};
@@ -192,18 +238,19 @@ class InteractionService {
       typeof stageIndex === 'number'
         ? stageIndex
         : (replication.experiment.stages || []).findIndex(({ id }) => id === stage.id);
+    const dataUsage = isTest ? undefined : previous ? previous.dataUsage : captureDataUsage(replication);
     const { session, created } = await SessionRepository.createStageOnce({
       user: userId,
       replication: replication.id,
       leia: leia.id,
       isTest,
+      ...(dataUsage ? { dataUsage } : {}),
       interactionMode: multi ? 'multi' : 'single',
       ...(multi ? { leias: flow.leias.map((entry) => entry.id) } : {}),
       ...(run ? { run: run.id } : {}),
       stageId: stage.id,
       ...(resolvedStageIndex >= 0 ? { stageIndex: resolvedStageIndex } : {}),
       ...(Object.keys(sourceStageIds).length ? { sourceStageIds } : {}),
-      previousStageSession: previous?.id,
       stageRunKey,
     });
     if (run) {
@@ -281,12 +328,12 @@ class InteractionService {
       }
       await SessionService.updateIsRunnerInitialized(session.id, true);
     }
-    if (!multi) await ConversationDynamicsService.openText(session.id, leia);
+    if (!multi && !isConsentPending(session)) await ConversationDynamicsService.openText(session.id, leia);
     return session.id;
   }
 
   async startStagedActivity(replication, userId) {
-    activityFlows(replication.experiment);
+    requireStagedActivity(replication.experiment);
     const firstStage = replication.experiment.stages[0];
     const lastRun = await ActivityRunService.findLatestByUserAndReplication(userId, replication.id);
     if (lastRun) {
@@ -316,28 +363,8 @@ class InteractionService {
       if (!replication.isRepeatable) {
         throw activityError('User has already finished this replication. Replication is not repeatable.', 403);
       }
-      const { run } = await ActivityRunService.createOnce({
-        user: userId,
-        replication: replication.id,
-        isTest: false,
-      });
-      return await this.openStage(replication, firstStage, {
-        userId,
-        run,
-        stageIndex: 0,
-        stageRunKey: `run:${run.id}:stage:${firstStage.id}`,
-      });
     }
 
-    // Fallback for legacy staged sessions created before ActivityRun existed.
-    const last = await SessionRepository.findLatestStageSession(userId, replication.id);
-    if (last && !last.finishedAt) return await this.openStageRunner(replication, last);
-    if (last && stageProgress(replication.experiment, last)?.hasNext) {
-      return await this.continueStage(last.id);
-    }
-    if (last && !replication.isRepeatable) {
-      throw activityError('User has already finished this replication. Replication is not repeatable.', 403);
-    }
     const { run } = await ActivityRunService.createOnce({
       user: userId,
       replication: replication.id,
@@ -358,7 +385,8 @@ class InteractionService {
     const replication = await ReplicationService.findById(previous.replication);
     if (!replication) throw activityError('Replication not found', 404);
     const run = previous.run ? await ActivityRunService.findById(previous.run) : null;
-    const hasOpenRun = Boolean(run && !run.finishedAt);
+    if (!run) throw activityError('Activity run not found', 404);
+    const hasOpenRun = !run.finishedAt;
     if (!previous.isTest && !replication.isActive && !hasOpenRun) {
       throw activityError('Replication is not active', 403);
     }
@@ -371,7 +399,7 @@ class InteractionService {
       run,
       stageIndex: progress.number,
       isTest: previous.isTest,
-      stageRunKey: run ? `run:${run.id}:stage:${nextStage.id}` : `next:${previous.id}`,
+      stageRunKey: `run:${run.id}:stage:${nextStage.id}`,
     });
   }
 
@@ -404,155 +432,53 @@ class InteractionService {
     }
 
     logger.info(`User ${userEmail} found`);
-    if (replication.experiment.stages) return await this.startStagedActivity(replication, user.id);
-
-    let session = await SessionService.findOneUnfinishedByUserAndReplication(user.id, replication.id);
-
-    if (!session) {
-      logger.info(
-        `Session not found for user ${userEmail} and replication ${replicationCode} checking possibility of creating a new one`
-      );
-      const hasAnyFinished = await SessionService.hasAnyFinished(user.id, replication.id);
-      if (hasAnyFinished && !replication.isRepeatable) {
-        const error = new Error('User has already finished this replication. Replication is not repeatable.');
-        error.statusCode = 403;
-        throw error;
-      } else {
-        logger.info(`Creating new session for user ${userEmail} and replication ${replicationCode}`);
-        if (isMultiLeiaEnabled(replication)) {
-          const entries = getMultiLeiaEntries(replication);
-          const problemLeia = getProblemLeia(replication);
-          session = await SessionService.create(user.id, replication.id, problemLeia.id, false, {
-            interactionMode: 'multi',
-            leias: entries.map((entry) => entry.id),
-          });
-        } else {
-          const nextLeiaId = await ReplicationService.getAndIncrementNextLeia(replication.id);
-          session = await SessionService.create(user.id, replication.id, nextLeiaId, false);
-        }
-        logger.info(`Session created for user ${userEmail} and replication ${replicationCode}`);
-      }
-    }
-
-    logger.info(`Session found for user ${userEmail} and replication ${replicationCode}`);
-    if (!session.isRunnerInitialized) {
-      logger.info(`Runner for session ${session.id} is not initialized, initializing now`);
-      const leia = replication.experiment.leias.find((leia) => session.leia.equals(leia.id));
-      if (!leia) {
-        const error = new Error('Leia not found');
-        error.statusCode = 404;
-        throw error;
-      }
-      if (session.interactionMode === 'multi') {
-        const entries = getMultiLeiaEntries(replication, session);
-        const result = await RunnerService.initializeMultiLeia(
-          session.id,
-          entries,
-          replication.experiment.orchestration
-        );
-        session = await SessionService.updateMultiLeiaState(session.id, result.state);
-      } else {
-        await RunnerService.initializeRunner(session.id, leia, replication.language);
-      }
-
-      // Update the runner status
-      session = await SessionService.updateIsRunnerInitialized(session.id, true);
-      logger.info(`Runner initialized for session ${session.id} with Leia ${leia.id}`);
-    }
-
-    if (session.interactionMode !== 'multi') {
-      const activeLeia = replication.experiment.leias.find((entry) => session.leia.equals(entry.id));
-      await ConversationDynamicsService.openText(session.id, activeLeia);
-    }
-    return session.id;
+    return await this.startStagedActivity(replication, user.id);
   }
 
-  async startTestSession(replicationId, leiaId, multiLeia = false, staged = false) {
+  async recordDataUsageConsent(sessionId, accepted) {
+    let session = await SessionService.findById(sessionId);
+    if (!session) throw activityError('Session not found', 404);
+    if (session.finishedAt) throw activityError('Session already finished', 409);
+    if (!session.isTest && session.dataUsage?.config?.dataUsageConsentRequired) {
+      const status = accepted ? 'accepted' : 'declined';
+      if (isConsentPending(session)) {
+        session = await SessionRepository.recordDataUsageConsent(sessionId, status, new Date())
+          || await SessionService.findById(sessionId);
+      }
+      if (session?.finishedAt || session?.dataUsage?.consentStatus !== status) {
+        throw activityError('Data usage consent has already been recorded', 409);
+      }
+      const leia = await ReplicationService.findLeia(session.replication, session.leia);
+      if (leia && session.interactionMode !== 'multi') {
+        await ConversationDynamicsService.openText(session.id, leia);
+      }
+    }
+    const { session: sessionData, messages } = await this.getSessionData(sessionId);
+    return { session: sessionData, messages };
+  }
+
+  async startTestSession(replicationId) {
     const replication = await ReplicationService.findById(replicationId);
     if (!replication) {
       const error = new Error('Replication not found');
       error.statusCode = 404;
       throw error;
     }
-    if (staged || replication.experiment.stages) {
-      if (!replication.experiment.stages) throw activityError('This activity has no stages');
-      activityFlows(replication.experiment);
-      const firstStage = replication.experiment.stages[0];
-      const { run } = await ActivityRunService.createOnce({
-        replication: replication.id,
-        isTest: true,
-      });
-      return await this.openStage(replication, firstStage, {
-        run,
-        stageIndex: 0,
-        isTest: true,
-        stageRunKey: `run:${run.id}:stage:${firstStage.id}`,
-      });
-    }
-    if (multiLeia) {
-      if (!isMultiLeiaEnabled(replication)) {
-        const error = new Error('MultiLEIA is not enabled for this replication');
-        error.statusCode = 400;
-        throw error;
-      }
-      const entries = getMultiLeiaEntries(replication);
-      const invalidEntry = entries.find(
-        (entry) =>
-          !entry.runnerConfiguration?.modelName ||
-          !entry.runnerConfiguration?.apiKeyId ||
-          !entry.runnerConfiguration?.apiKeyRequesterId ||
-          entry.runnerConfiguration?.audioMode
-      );
-      if (invalidEntry) {
-        const error = new Error('All MultiLEIA actors require a valid text runner configuration');
-        error.statusCode = 400;
-        throw error;
-      }
-      const problemLeia = getProblemLeia(replication);
-      let session = await SessionService.create(null, replicationId, problemLeia.id, true, {
-        interactionMode: 'multi',
-        leias: entries.map((entry) => entry.id),
-      });
-      const result = await RunnerService.initializeMultiLeia(
-        session.id,
-        entries,
-        replication.experiment.orchestration
-      );
-      session = await SessionService.updateMultiLeiaState(session.id, result.state);
-      session = await SessionService.updateIsRunnerInitialized(session.id, true);
-      logger.info(`MultiLEIA runner initialized for test session ${session.id}`);
-      return session.id;
-    }
-
-    leiaId = new mongoose.Types.ObjectId(`${leiaId}`);
-    const leia = replication.experiment.leias.find((leia) => leiaId.equals(leia.id));
-
-    if (!leia) {
-      const error = new Error('Leia not found');
-      error.statusCode = 404;
-      throw error;
-    }
-    if (!leia.runnerConfiguration?.modelName || !leia.runnerConfiguration?.apiKeyId || !leia.runnerConfiguration?.apiKeyRequesterId) {
-      const error = new Error('Invalid runner configuration');
-      error.statusCode = 400;
-      throw error;
-    }
-
-    let session = await SessionService.create(null, replicationId, leiaId, true);
-
-    // Initialize runner for the session
-    await RunnerService.initializeRunner(session.id, leia, replication.language);
-
-
-    // Update the runner status
-    session = await SessionService.updateIsRunnerInitialized(session.id, true);
-    logger.info(`Runner initialized for session ${session.id} with Leia ${leia.id}`);
-    await ConversationDynamicsService.openText(session.id, leia);
-
-    return session.id;
+    requireStagedActivity(replication.experiment);
+    const firstStage = replication.experiment.stages[0];
+    const { run } = await ActivityRunService.createOnce({
+      replication: replication.id,
+      isTest: true,
+    });
+    return await this.openStage(replication, firstStage, {
+      run,
+      stageIndex: 0,
+      isTest: true,
+      stageRunKey: `run:${run.id}:stage:${firstStage.id}`,
+    });
   }
 
-  async getSessionData(sessionId) {
+  async getSessionData(sessionId, { includeSpectateLink = true } = {}) {
     const session = await SessionService.findById(sessionId);
     if (!session) {
       const error = new Error('Session not found');
@@ -578,9 +504,8 @@ class InteractionService {
 
     const experiment = replication.experiment;
     const stage = experiment.stages?.find(({ id }) => id === session.stageId);
-    const multiLeia = buildMultiLeiaPayload(stage
-      ? { experiment: stageExperiment(experiment, stage) }
-      : replication, session);
+    if (!stage) throw activityError('Stage not found', 404);
+    const multiLeia = buildMultiLeiaPayload({ experiment: stageExperiment(experiment, stage) }, session);
     const progress = stageProgress(experiment, session);
 
     const replicationData = typeof replication.toJSON === 'function' ? replication.toJSON() : { ...replication };
@@ -598,7 +523,10 @@ class InteractionService {
     const showSolutionEnabled =
       (Boolean(leia.configuration?.askSolution) || evaluationMode === 'rubric') &&
       leia.configuration?.showSolution !== false;
-    const conversationRequiredForNextStage = Boolean(getConversationRequirementForLeia(experiment, leia));
+    const showEvaluationEnabled = shouldShowEvaluationToParticipant(leia.configuration);
+    const conversationRequiredForNextStage =
+      leia.configuration?.mode !== 'transcription' &&
+      Boolean(getConversationRequirementForLeia(experiment, leia));
 
     if (!session.finishedAt || !showSolutionEnabled) {
       delete leia.leia.spec.problem.spec.solution;
@@ -655,6 +583,7 @@ class InteractionService {
 
     leia.audioMode = audioMode;
     leia.showReferenceSolution = hasReferenceSolution && showSolutionEnabled;
+    leia.showEvaluation = showEvaluationEnabled;
     leia.requiresConversationForNextStage = conversationRequiredForNextStage;
     if (infographicConfig.showToStudent && (infographicSrc || infographicFallbackSrc)) {
       leia.infographic = {
@@ -677,16 +606,46 @@ class InteractionService {
     // Supervisor data is instructor-only: strip it (and the supervisor config)
     // from the payload the student receives.
     const sessionData = stripSupervisorFields(session);
-    if (!showSolutionEnabled) {
+    if (!showEvaluationEnabled) {
       delete sessionData.evaluation;
       delete sessionData.score;
       delete sessionData.evaluationMode;
       delete sessionData.rubricEvaluation;
     }
-    if (progress) sessionData.stage = progress;
+    if (progress) {
+      sessionData.stage = progress;
+      sessionData.stagePlan = publicStagePlan(replication, session);
+    }
+    const previousConversation = publicPreviousConversationConfig(experiment, stage, leia);
+    if (previousConversation) sessionData.previousConversation = previousConversation;
+    const previousSubmittedSolution = publicPreviousSubmittedSolutionConfig(experiment, stage, leia);
+    if (previousSubmittedSolution) sessionData.previousSubmittedSolution = previousSubmittedSolution;
+    if (leia.configuration) {
+      delete leia.configuration.previousConversation;
+      delete leia.configuration.previousSubmittedSolution;
+    }
     sessionData.conversationDynamics = publicDynamicsState(session, leia);
     delete leia.leia.spec.behaviour.spec.conversationDynamics;
     if (leia.leia?.spec) delete leia.leia.spec.supervisorConfig;
+
+    if (
+      includeSpectateLink &&
+      session.finishedAt &&
+      !progress?.hasNext &&
+      typeof SpectatorService.generateSpectateToken === 'function'
+    ) {
+      try {
+        const oneYearInSeconds = 365 * 24 * 60 * 60;
+        const spectatorData = await SpectatorService.generateSpectateToken(session.id, oneYearInSeconds);
+        if (spectatorData?.token) {
+          sessionData.spectateUrl = SpectatorService.generateSpectateUrl(session.id, spectatorData.token);
+          sessionData.spectateToken = spectatorData.token;
+          sessionData.spectateExpiresAt = spectatorData.expiresAt;
+        }
+      } catch (error) {
+        logger.warn(`Failed to generate spectate link for finished session ${session.id}: ${error.message}`);
+      }
+    }
 
     return {
       session: sessionData,
@@ -740,6 +699,181 @@ class InteractionService {
     return { solution, solutionFormat };
   }
 
+  async getPreviousStageConversation(sessionId, { view } = {}) {
+    const session = await SessionService.findById(sessionId);
+    if (!session) {
+      throw activityError('Session not found', 404);
+    }
+
+    const replication = await ReplicationService.findById(session.replication);
+    if (!replication) {
+      throw activityError('Replication not found', 404);
+    }
+
+    const experiment = replication.experiment;
+    const stages = experiment?.stages || [];
+    const stage = stages.find(({ id }) => id === session.stageId);
+    const currentLeia = experiment?.leias?.find(
+      (entry) => String(entry.id) === String(session.leia)
+    );
+    const config = getLeiaPreviousConversationConfig(experiment, stage, currentLeia);
+    if (!config) {
+      throw activityError('Previous conversation is not enabled for this stage', 403);
+    }
+
+    if (view === 'editor' && config.availability === 'chat') {
+      throw activityError('Previous conversation is only available in chat for this stage', 403);
+    }
+    if (view === 'chat' && config.availability === 'editor') {
+      throw activityError('Previous conversation is only available in the editor for this stage', 403);
+    }
+
+    const sourceSession = await resolveSourceStageSession(session, config.sourceStageId);
+    const sourceStage = stages.find(({ id }) => id === config.sourceStageId);
+    const sourceLeia = experiment?.leias?.find(
+      (entry) => String(entry.id) === String(sourceSession.leia)
+    );
+
+    const serializeMessage = (message, fallbackIndex) => {
+      const plain = typeof message?.toJSON === 'function' ? message.toJSON() : message || {};
+      return {
+        id: plain.id ? String(plain.id) : `prev-msg-${fallbackIndex}`,
+        text: typeof plain.text === 'string' ? plain.text : '',
+        isLeia: Boolean(plain.isLeia),
+        ...(plain.timestamp ? { timestamp: plain.timestamp } : {}),
+        ...(plain.sequence !== undefined ? { sequence: plain.sequence } : {}),
+        ...(plain.senderType ? { senderType: plain.senderType } : {}),
+        ...(plain.senderId ? { senderId: String(plain.senderId) } : {}),
+        ...(plain.senderName ? { senderName: plain.senderName } : {}),
+      };
+    };
+
+    const mode = sourceLeia?.configuration?.mode || 'standard';
+    let messages = [];
+    let externalTranscriptionLink = null;
+
+    if (mode === 'transcription') {
+      if (Array.isArray(sourceLeia?.configuration?.data?.messages)) {
+        messages = sourceLeia.configuration.data.messages.map(serializeMessage);
+      } else if (typeof sourceLeia?.configuration?.data?.link === 'string' && sourceLeia.configuration.data.link.trim()) {
+        externalTranscriptionLink = sourceLeia.configuration.data.link.trim();
+      }
+    } else {
+      const rawMessages = (await MessageService.findBySession(sourceSession.id)) || [];
+      const finishedMs = sourceSession.finishedAt ? new Date(sourceSession.finishedAt).getTime() : null;
+      messages = rawMessages
+        .filter((message) => {
+          if (finishedMs === null || Number.isNaN(finishedMs) || !message?.timestamp) return true;
+          const msgMs = new Date(message.timestamp).getTime();
+          return Number.isNaN(msgMs) || msgMs <= finishedMs;
+        })
+        .map(serializeMessage);
+    }
+
+    const personaSpec = sourceLeia?.leia?.spec?.persona?.spec || {};
+    const leiaName =
+      (typeof personaSpec.firstName === 'string' && personaSpec.firstName.trim()) ||
+      (typeof personaSpec.fullName === 'string' && personaSpec.fullName.trim()) ||
+      (typeof sourceLeia?.leia?.metadata?.name === 'string' && sourceLeia.leia.metadata.name.trim()) ||
+      'LEIA';
+    const personaAvatar =
+      typeof personaSpec.avatar === 'string' && personaSpec.avatar.trim()
+        ? personaSpec.avatar.trim()
+        : null;
+    const leiaId = sourceLeia?.leia?.id
+      ? String(sourceLeia.leia.id)
+      : sourceLeia?.id
+        ? String(sourceLeia.id)
+        : null;
+    const personaId = sourceLeia?.leia?.spec?.persona?.id
+      ? String(sourceLeia.leia.spec.persona.id)
+      : null;
+    const audioMode = sourceLeia?.runnerConfiguration?.audioMode || null;
+    const multiLeia = buildMultiLeiaPayload(
+      sourceStage ? { experiment: stageExperiment(experiment, sourceStage) } : replication,
+      sourceSession
+    );
+
+    return {
+      stage: {
+        number: config.stageNumber,
+        total: stages.length,
+      },
+      availability: config.availability,
+      interactionMode: sourceSession.interactionMode || 'single',
+      mode,
+      audioMode,
+      leiaName,
+      personaAvatar,
+      leiaId,
+      personaId,
+      ...(multiLeia ? { actors: multiLeia.actors } : {}),
+      ...(externalTranscriptionLink ? { externalTranscriptionLink } : {}),
+      messages,
+    };
+  }
+
+  async getPreviousStageSubmittedSolution(sessionId, { view } = {}) {
+    const session = await SessionService.findById(sessionId);
+    if (!session) {
+      throw activityError('Session not found', 404);
+    }
+
+    const replication = await ReplicationService.findById(session.replication);
+    if (!replication) {
+      throw activityError('Replication not found', 404);
+    }
+
+    const experiment = replication.experiment;
+    const stages = experiment?.stages || [];
+    const stage = stages.find(({ id }) => id === session.stageId);
+    const currentLeia = experiment?.leias?.find(
+      (entry) => String(entry.id) === String(session.leia)
+    );
+    const config = getLeiaPreviousSubmittedSolutionConfig(experiment, stage, currentLeia);
+    if (!config) {
+      throw activityError('Previous submitted solution is not enabled for this stage', 403);
+    }
+
+    if (view === 'editor' && config.availability === 'chat') {
+      throw activityError(
+        'Previous submitted solution is only available in chat for this stage',
+        403
+      );
+    }
+    if (view === 'chat' && config.availability === 'editor') {
+      throw activityError(
+        'Previous submitted solution is only available in the editor for this stage',
+        403
+      );
+    }
+
+    const sourceSession = await resolveSourceStageSession(session, config.sourceStageId);
+    const sourceStage = stages.find(({ id }) => id === config.sourceStageId);
+    const sourceLeia = experiment?.leias?.find(
+      (entry) => String(entry.id) === String(sourceSession.leia)
+    );
+    const sourceProblemLeia =
+      sourceStage?.orchestration?.mode === 'multi'
+        ? getStageProblemLeia(experiment, sourceStage)
+        : sourceLeia;
+    const solutionFormat =
+      sourceProblemLeia?.leia?.spec?.problem?.spec?.solutionFormat ||
+      sourceLeia?.leia?.spec?.problem?.spec?.solutionFormat ||
+      'text';
+
+    return {
+      stage: {
+        number: config.stageNumber,
+        total: stages.length,
+      },
+      availability: config.availability,
+      solution: typeof sourceSession.result === 'string' ? sourceSession.result : null,
+      solutionFormat,
+      submittedAt: sourceSession.finishedAt || null,
+    };
+  }
+
   async streamSessionMessage(sessionId, message, options = {}) {
     let session = await SessionService.findById(sessionId);
     if (!session) {
@@ -747,6 +881,8 @@ class InteractionService {
       error.statusCode = 404;
       throw error;
     }
+    assertConsentDecided(session);
+    if (session.finishedAt && shouldRemoveConversation(session)) throw activityError('Session already finished', 409);
     if (session.interactionMode !== 'multi') {
       const error = new Error('Streaming group chat is only available for MultiLEIA sessions');
       error.statusCode = 400;
@@ -841,6 +977,8 @@ class InteractionService {
       error.statusCode = 404;
       throw error;
     }
+    assertConsentDecided(session);
+    if (session.finishedAt && shouldRemoveConversation(session)) throw activityError('Session already finished', 409);
 
     const leia = await ReplicationService.findLeia(session.replication, session.leia);
 
@@ -1017,6 +1155,7 @@ class InteractionService {
       error.statusCode = 404;
       throw error;
     }
+    assertConsentDecided(session);
 
     if (session.finishedAt && session.result !== result) {
       const error = new Error('Session already finished');
@@ -1041,19 +1180,25 @@ class InteractionService {
       if (
         replication &&
         getConversationRequirementForLeia(replication.experiment, dynamicsLeia) &&
-        !timerExpired &&
-        !(session.messages?.length > 0)
+        !timerExpired
       ) {
-        throw activityError(
-          'Send at least one message before finishing this stage because a later stage uses its conversation',
-          400
-        );
+        if (dynamicsLeia?.configuration?.mode === 'transcription') {
+          if (!hasTranscriptionMessages(dynamicsLeia)) {
+            throw activityError(
+              'This stage requires non-empty transcription chat messages because a later stage uses its conversation',
+              400
+            );
+          }
+        } else if (!(session.messages?.length > 0)) {
+          throw activityError(
+            'Send at least one message before finishing this stage because a later stage uses its conversation',
+            400
+          );
+        }
       }
-      session = session.stageId
-        ? await SessionService.finishStage(session.id, result)
-        : await SessionService.saveResultAndFinish(session.id, result);
+      const removalDueAt = conversationRemovalTime(session);
+      session = await SessionService.finishStage(session.id, result, removalDueAt);
       if (
-        session.stageId &&
         session.run &&
         replication &&
         !stageProgress(replication.experiment, session)?.hasNext
@@ -1064,7 +1209,7 @@ class InteractionService {
       const evalMode = resolveEvaluationMode(dynamicsLeia?.configuration);
       if (
         evalMode !== 'none' &&
-        dynamicsLeia?.configuration?.showSolution === false &&
+        (dynamicsLeia?.configuration?.showSolution === false || (removalDueAt && evalMode === 'rubric')) &&
         (evalMode === 'rubric' || (typeof result === 'string' && result.trim()))
       ) {
         this.evaluateSessionAsync(session.id, result);
@@ -1072,23 +1217,24 @@ class InteractionService {
     }
 
     const finalLeia = await ReplicationService.findLeia(session.replication, session.leia);
-    const finalEvalMode = resolveEvaluationMode(finalLeia?.configuration);
-    const hideEvaluation =
-      finalLeia?.configuration?.showSolution === false ||
-      (finalLeia?.configuration?.askSolution === false && finalEvalMode !== 'rubric');
+    const hideEvaluation = !shouldShowEvaluationToParticipant(finalLeia?.configuration);
     return await this.finishedSessionData(session, { hideEvaluation });
   }
 
   async executeSessionEvaluation(session, leia, replication) {
     const evaluationMode = resolveEvaluationMode(leia?.configuration);
+    const emitToSessionRoom = shouldShowEvaluationToParticipant(leia?.configuration);
     if (evaluationMode === 'rubric') {
       const rubric = leia?.leia?.spec?.rubric;
       if (!rubric?.spec?.sections?.length) {
         throw activityError('Rubric is missing for this LEIA', 400);
       }
-      const messages = await MessageService.findBySession(session.id);
-      const currentConversation = (messages || [])
-        .filter((message) => !session.finishedAt || message.timestamp <= session.finishedAt)
+      const isTranscriptionMode = leia?.configuration?.mode === 'transcription';
+      const messages = isTranscriptionMode
+        ? (Array.isArray(leia?.configuration?.data?.messages) ? leia.configuration.data.messages : [])
+        : ((await MessageService.findBySession(session.id)) || []);
+      const currentConversation = messages
+        .filter((message) => isTranscriptionMode || !session.finishedAt || message.timestamp <= session.finishedAt)
         .map((message) => ({
           role: message.senderType || (message.isLeia ? 'agent' : 'participant'),
           ...(message.senderName ? { speaker: message.senderName } : {}),
@@ -1096,11 +1242,21 @@ class InteractionService {
         }));
       const promptTemplate = rubric.spec.evaluationPrompt || '';
       const requestedPrevious = new Set(
-        [...promptTemplate.matchAll(referencePattern)].map((match) => match[1])
+        [...promptTemplate.matchAll(referencePattern)].map((match) => match[1] || 'problem')
       );
-      const previousOutputs = requestedPrevious.size
+      const previousData = requestedPrevious.size
         ? await resolvePreviousStageOutputs(session, requestedPrevious)
         : {};
+      const previousStageContext = {};
+      if (requestedPrevious.has('conversation') || requestedPrevious.has('submitedSolution')) {
+        previousStageContext.outputs = {
+          ...(requestedPrevious.has('conversation') ? { conversation: previousData.conversation } : {}),
+          ...(requestedPrevious.has('submitedSolution') ? { submitedSolution: previousData.submitedSolution } : {}),
+        };
+      }
+      if (requestedPrevious.has('problem')) {
+        previousStageContext.leia = { problem: previousData.problem || {} };
+      }
       const runnerConfiguration = leia?.runnerConfiguration
         ? {
             ...leia.runnerConfiguration,
@@ -1119,19 +1275,25 @@ class InteractionService {
               submitedSolution: session.result ?? null,
             },
           },
-          ...(requestedPrevious.size ? { previousStage: { outputs: previousOutputs } } : {}),
+          ...(requestedPrevious.size ? { previousStage: previousStageContext } : {}),
         },
         language: replication?.language || 'en',
         runnerConfiguration,
+        ...(session.finishedAt && shouldRemoveConversation(session) ? { suppressTracing: true } : {}),
       });
       return await SessionService.saveEvaluationAndScore(session.id, res.evaluation, res.score, {
         evaluationMode: 'rubric',
         rubricEvaluation: res.rubricEvaluation,
+        emitToSessionRoom,
       });
     }
 
-    const res = await RunnerService.getEvaluationAndScore(session.id, session.result);
-    return await SessionService.saveEvaluationAndScore(session.id, res.evaluation, res.score);
+    const res = session.finishedAt && shouldRemoveConversation(session)
+      ? await RunnerService.getEvaluationAndScore(session.id, session.result, { suppressTracing: true })
+      : await RunnerService.getEvaluationAndScore(session.id, session.result);
+    return await SessionService.saveEvaluationAndScore(session.id, res.evaluation, res.score, {
+      emitToSessionRoom,
+    });
   }
 
   evaluateSessionAsync(sessionId, result) {
@@ -1165,21 +1327,44 @@ class InteractionService {
       delete data.evaluationMode;
       delete data.rubricEvaluation;
     }
-    if (session.stageId && typeof ReplicationService.findById === 'function') {
+    if (typeof ReplicationService.findById === 'function') {
       const replication = await ReplicationService.findById(session.replication);
-      if (replication) data.stage = stageProgress(replication.experiment, session);
+      if (replication) {
+        data.stage = stageProgress(replication.experiment, session);
+        if (data.stage) data.stagePlan = publicStagePlan(replication, session);
+        const stage = replication.experiment?.stages?.find(({ id }) => id === session.stageId);
+        const currentLeia = replication.experiment?.leias?.find(
+          (entry) => String(entry.id) === String(session.leia)
+        );
+        const previousConversation = publicPreviousConversationConfig(
+          replication.experiment,
+          stage,
+          currentLeia
+        );
+        if (previousConversation) data.previousConversation = previousConversation;
+        const previousSubmittedSolution = publicPreviousSubmittedSolutionConfig(
+          replication.experiment,
+          stage,
+          currentLeia
+        );
+        if (previousSubmittedSolution) data.previousSubmittedSolution = previousSubmittedSolution;
+      }
     }
-    // Generate spectator link with 1 year expiration
-    const oneYearInSeconds = 365 * 24 * 60 * 60; // 31,536,000 seconds
-    const spectatorData = await SpectatorService.generateSpectateToken(session.id, oneYearInSeconds);
-    const spectateUrl = SpectatorService.generateSpectateUrl(session.id, spectatorData.token);
+    if (!data.stage?.hasNext) {
+      // Generate spectator link with 1 year expiration on the final stage
+      const oneYearInSeconds = 365 * 24 * 60 * 60; // 31,536,000 seconds
+      const spectatorData = await SpectatorService.generateSpectateToken(session.id, oneYearInSeconds);
+      const spectateUrl = SpectatorService.generateSpectateUrl(session.id, spectatorData.token);
 
-    return {
-      ...data,
-      spectateUrl,
-      spectateToken: spectatorData.token,
-      spectateExpiresAt: spectatorData.expiresAt,
-    };
+      return {
+        ...data,
+        spectateUrl,
+        spectateToken: spectatorData.token,
+        spectateExpiresAt: spectatorData.expiresAt,
+      };
+    }
+
+    return data;
   }
 
   async finishSession(sessionId) {
@@ -1189,11 +1374,12 @@ class InteractionService {
       error.statusCode = 404;
       throw error;
     }
+    assertConsentDecided(session);
+    let removalDueAt;
     if (session.finishedAt) {
-      if (session.stageId) return await this.finishedSessionData(session);
-      const error = new Error('Session already finished');
-      error.statusCode = 403;
-      throw error;
+      const existingLeia = await ReplicationService.findLeia(session.replication, session.leia);
+      const hideEvaluation = !shouldShowEvaluationToParticipant(existingLeia?.configuration);
+      return await this.finishedSessionData(session, { hideEvaluation });
     }
     if (typeof LukeService.flushSessionHistory === 'function') {
       const flushed = await LukeService.flushSessionHistory(session.id);
@@ -1211,20 +1397,26 @@ class InteractionService {
     if (
       replication &&
       getConversationRequirementForLeia(replication.experiment, dynamicsLeia) &&
-      !timerExpired &&
-      !(session.messages?.length > 0)
+      !timerExpired
     ) {
-      throw activityError(
-        'Send at least one message before finishing this stage because a later stage uses its conversation',
-        400
-      );
+      if (dynamicsLeia?.configuration?.mode === 'transcription') {
+        if (!hasTranscriptionMessages(dynamicsLeia)) {
+          throw activityError(
+            'This stage requires non-empty transcription chat messages because a later stage uses its conversation',
+            400
+          );
+        }
+      } else if (!(session.messages?.length > 0)) {
+        throw activityError(
+          'Send at least one message before finishing this stage because a later stage uses its conversation',
+          400
+        );
+      }
     }
-    session = session.stageId
-      ? await SessionService.finishStage(session.id)
-      : await SessionService.finish(session.id);
+    removalDueAt = conversationRemovalTime(session);
+    session = await SessionService.finishStage(session.id, undefined, removalDueAt);
 
     if (
-      session.stageId &&
       session.run &&
       replication &&
       !stageProgress(replication.experiment, session)?.hasNext
@@ -1238,7 +1430,7 @@ class InteractionService {
 
     const finishedEvalMode = resolveEvaluationMode(finishedLeia?.configuration);
     if (finishedEvalMode === 'rubric') {
-      if (finishedLeia?.configuration?.showSolution === false) {
+      if (finishedLeia?.configuration?.showSolution === false || removalDueAt) {
         this.evaluateSessionAsync(session.id);
       }
     } else {
@@ -1246,9 +1438,7 @@ class InteractionService {
       logger.info(`Cache deleted for session ${session.id}`);
     }
 
-    const hideEvaluation =
-      finishedLeia?.configuration?.showSolution === false ||
-      (finishedLeia?.configuration?.askSolution === false && finishedEvalMode !== 'rubric');
+    const hideEvaluation = !shouldShowEvaluationToParticipant(finishedLeia?.configuration);
     return await this.finishedSessionData(session, { hideEvaluation });
   }
 
