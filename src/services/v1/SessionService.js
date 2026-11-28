@@ -47,12 +47,6 @@ class SessionService {
   async findByUserAndReplication(userId, replicationId) {
     return await SessionRepository.findByUserAndReplication(userId, replicationId);
   }
-  async findOneUnfinishedByUserAndReplication(userId, replicationId) {
-    return await SessionRepository.findOneUnfinishedByUserAndReplication(userId, replicationId);
-  }
-  async hasAnyFinished(userId, replicationId) {
-    return await SessionRepository.hasAnyFinished(userId, replicationId);
-  }
 
   // WRITE METHODS
 

@@ -25,7 +25,6 @@ const sessionSchema = new Schema(
       submitedSolution: String,
       problem: String,
     },
-    previousStageSession: Schema.Types.ObjectId,
     stageRunKey: String,
     result: {
       type: String,
