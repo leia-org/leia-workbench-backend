@@ -80,6 +80,28 @@ export const updateReplicationFormValidator = Joi.object({
   form: Joi.string().required(),
 });
 
+export const updateDataUsageValidator = Joi.object({
+  dataUsageConfig: Joi.object({
+    dataUsageConsentRequired: Joi.boolean().required(),
+    dataUsageConsentMessage: Joi.string().trim().min(1).required(),
+    conversationAutomatedRemoval: Joi.boolean().required(),
+  }).required(),
+});
+
 export const updateSessionScoreValidator = Joi.object({
   score: Joi.number().min(0).max(100).required(),
 });
+
+const previousStageResourceValidator = Joi.object({
+  enabled: Joi.boolean().required(),
+  sourceStageId: Joi.string().trim().min(1).allow(null).optional(),
+  availability: Joi.string().valid('chat', 'editor', 'both').optional(),
+});
+
+export const updateStagePreviousConversationValidator = previousStageResourceValidator;
+
+export const updateLeiaPreviousStageViewValidator = Joi.object({
+  previousConversation: previousStageResourceValidator.optional(),
+  previousSubmittedSolution: previousStageResourceValidator.optional(),
+  applyToStage: Joi.boolean().optional(),
+}).or('previousConversation', 'previousSubmittedSolution');

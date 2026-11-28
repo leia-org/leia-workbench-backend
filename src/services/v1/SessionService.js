@@ -50,8 +50,39 @@ class SessionService {
 
   // WRITE METHODS
 
-  async finishStage(id, result) {
-    const changes = { finishedAt: new Date(), ...(result !== undefined ? { result } : {}) };
+  async create(userId, replicationId, leiaId, isTest = false, options = {}) {
+    const sessionData = {
+      user: userId,
+      replication: replicationId,
+      leia: leiaId,
+      isTest,
+      interactionMode: options.interactionMode || 'single',
+    };
+    if (options.dataUsage) sessionData.dataUsage = options.dataUsage;
+    if (Array.isArray(options.leias) && options.leias.length > 0) {
+      sessionData.leias = options.leias;
+    }
+    if (options.multiLeiaState) {
+      sessionData.multiLeiaState = options.multiLeiaState;
+    }
+    return await SessionRepository.create(sessionData);
+  }
+
+  async finish(id, conversationRemovalDueAt) {
+    const session = await SessionRepository.update(id, {
+      finishedAt: new Date(),
+      ...(conversationRemovalDueAt ? { conversationRemovalDueAt } : {}),
+    });
+    this.emitFinished(id, session);
+    return session;
+  }
+
+  async finishStage(id, result, conversationRemovalDueAt) {
+    const changes = {
+      finishedAt: new Date(),
+      ...(result !== undefined ? { result } : {}),
+      ...(conversationRemovalDueAt ? { conversationRemovalDueAt } : {}),
+    };
     const session = await SessionRepository.finishStage(id, changes);
     if (session) {
       this.emitFinished(id, session);
@@ -65,11 +96,17 @@ class SessionService {
   emitFinished(id, session) {
     // Emit WebSocket event
     try {
-      emitToSession(id, 'session:finished', { sessionId: id, finishedAt: session.finishedAt });
-      emitToReplication(session.replication.toString(), 'session:finished', {
+      emitToSession(id, 'session:finished', {
         sessionId: id,
         finishedAt: session.finishedAt,
+        ...(session.result !== undefined ? { result: session.result } : {}),
       });
+      if (session.replication) {
+        emitToReplication(session.replication.toString(), 'session:finished', {
+          sessionId: id,
+          finishedAt: session.finishedAt,
+        });
+      }
     } catch (error) {
       console.error('Failed to emit session finished via WebSocket:', error);
     }
@@ -80,6 +117,18 @@ class SessionService {
     return await SessionRepository.update(id, { result });
   }
 
+  async saveResultAndFinish(id, result, conversationRemovalDueAt) {
+    const session = await SessionRepository.update(id, {
+      result,
+      finishedAt: new Date(),
+      ...(conversationRemovalDueAt ? { conversationRemovalDueAt } : {}),
+    });
+    if (session) {
+      this.emitFinished(id, session);
+    }
+    return session;
+  }
+
   async saveEvaluation(id, evaluation) {
     return await SessionRepository.update(id, { evaluation });
   }
@@ -88,8 +137,40 @@ class SessionService {
     return await SessionRepository.update(id, { score });
   }
 
-  async saveEvaluationAndScore(id, evaluation, score) {
-    return await SessionRepository.update(id, { score, evaluation });
+  async saveEvaluationAndScore(id, evaluation, score, details = {}) {
+    const updates = {
+      score,
+      evaluation,
+      ...(details.evaluationMode ? { evaluationMode: details.evaluationMode } : {}),
+      ...(details.rubricEvaluation !== undefined ? { rubricEvaluation: details.rubricEvaluation } : {}),
+    };
+    const updated = await SessionRepository.update(id, updates);
+    if (updated) {
+      this.emitEvaluated(id, updated, {
+        emitToSessionRoom: details.emitToSessionRoom !== false,
+      });
+    }
+    return updated;
+  }
+
+  emitEvaluated(id, session, { emitToSessionRoom = true } = {}) {
+    try {
+      const payload = {
+        sessionId: id,
+        score: session.score,
+        evaluationMode: session.evaluationMode || (session.rubricEvaluation ? 'rubric' : 'classic'),
+        evaluation: session.evaluation,
+        ...(session.rubricEvaluation ? { rubricEvaluation: session.rubricEvaluation } : {}),
+      };
+      if (emitToSessionRoom) {
+        emitToSession(id, 'session:evaluated', payload);
+      }
+      if (session.replication) {
+        emitToReplication(session.replication.toString(), 'session:evaluated', payload);
+      }
+    } catch (error) {
+      console.error('Failed to emit session evaluated via WebSocket:', error);
+    }
   }
 
   async addMessage(id, messageId) {

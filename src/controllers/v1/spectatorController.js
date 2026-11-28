@@ -3,12 +3,16 @@ import SessionRepository from '../../repositories/v1/SessionRepository.js';
 import SessionService from '../../services/v1/SessionService.js';
 import ReplicationService from '../../services/v1/ReplicationService.js';
 import InteractionService from '../../services/v1/InteractionService.js';
+import TestRunService from '../../services/v1/TestRunService.js';
+import { isTestRunsPreviewEnabled } from '../../config/testRuns.js';
+import { ownsReplication } from '../../utils/replicationOwnership.js';
 
 export const generateSpectateToken = async (req, res, next) => {
   try {
     const { id: sessionId } = req.params;
     const { expiresIn = 3600 } = req.body;
-    await SessionService.checkReplicationAccess(sessionId, req.user.isAdmin, req.user.shareToken);
+    const canManageReplication = Boolean(req.canManageReplication ?? req.user?.isAdmin);
+    await SessionService.checkReplicationAccess(sessionId, canManageReplication, req.user?.shareToken);
     const result = await SpectatorService.generateSpectateToken(sessionId, expiresIn);
     const spectateUrl = SpectatorService.generateSpectateUrl(sessionId, result.token);
 
@@ -27,23 +31,20 @@ export const getSessionForSpectator = async (req, res, next) => {
 
     // Verify token (already done in middleware)
     // Token payload is in req.spectateSession / req.spectateRun
-
-    if (req.spectateSession !== sessionId) {
-      let authorizedByRun = false;
-      if (req.spectateRun) {
-        const target = await SessionRepository.findById(sessionId);
-        authorizedByRun = Boolean(target?.run && String(target.run) === String(req.spectateRun));
-      }
-      if (!authorizedByRun) {
-        const error = new Error('Spectate token does not match session');
-        error.statusCode = 403;
-        throw error;
-      }
+    const authorized = await SpectatorService.isSessionAuthorizedForSpectateToken(sessionId, {
+      spectateSession: req.spectateSession,
+      spectateRun: req.spectateRun,
+    });
+    if (!authorized) {
+      const error = new Error('Spectate token does not match session');
+      error.statusCode = 403;
+      throw error;
     }
 
-    const data = await InteractionService.getSessionData(sessionId)
+    const data = await InteractionService.getSessionData(sessionId, { includeSpectateLink: false });
+    const runStages = await SpectatorService.getRunStagesForSession(sessionId, data);
 
-    res.json(data)
+    res.json(runStages ? { ...data, runStages } : data);
   } catch (error) {
     next(error);
   }
@@ -58,18 +59,25 @@ export const getLiveSessionsByReplication = async (req, res, next) => {
     if (userId) {
       options.userId = userId;
     }
-    await ReplicationService.checkAccess(replicationId, req.user.isAdmin, req.user.shareToken);
-    const [replication, sessions] = await Promise.all([
-      ReplicationService.findById(replicationId),
-      SessionRepository.findByReplicationAndPopulateMessages(replicationId),
-    ]);
-    const stages = replication?.experiment?.stages || [];
-    const stageIndexById = new Map(stages.map(({ id }, index) => [id, index]));
+    const replication = req.replication ?? (await ReplicationService.findById(replicationId));
+    const canManageReplication = Boolean(
+      req.canManageReplication ??
+        (req.user?.isAdmin || (replication && ownsReplication(replication, req.user)))
+    );
+    await ReplicationService.checkAccess(replicationId, canManageReplication, req.user?.shareToken);
+    const sessions = await SessionRepository.findByReplicationAndPopulateMessages(replicationId);
+    const stages = Array.isArray(replication?.experiment?.stages) ? replication.experiment.stages : [];
+    const stageIndexById = new Map(stages.filter((stage) => stage?.id).map(({ id }, index) => [id, index]));
     const stageTotal = stages.length || null;
+    // Test runs recorded so far, so the dashboard keeps them across a refresh
+    // (live ones arrive afterwards as session:testRun events).
+    const testRunsBySession = isTestRunsPreviewEnabled()
+      ? await TestRunService.liveSummariesBySession(replicationId)
+      : null;
 
     // Format sessions for dashboard
     const formattedSessions = sessions.map((session) => {
-      const messages = session.messages || [];
+      const messages = Array.isArray(session.messages) ? session.messages.filter(Boolean) : [];
       const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
       const resolvedStageIndex =
         typeof session.stageIndex === 'number'
@@ -77,7 +85,11 @@ export const getLiveSessionsByReplication = async (req, res, next) => {
           : session.stageId && stageIndexById.has(session.stageId)
             ? stageIndexById.get(session.stageId)
             : null;
-      const flags = req.user.isAdmin && Array.isArray(session.supervisorFlags) ? session.supervisorFlags : undefined;
+      const flags =
+        canManageReplication && Array.isArray(session.supervisorFlags)
+          ? session.supervisorFlags
+          : undefined;
+      const testRuns = testRunsBySession?.get(String(session.id));
 
       return {
         id: session.id,
@@ -90,7 +102,15 @@ export const getLiveSessionsByReplication = async (req, res, next) => {
         startedAt: session.startedAt,
         finishedAt: session.finishedAt,
         isActive: !session.finishedAt,
+        score: session.score ?? null,
+        evaluationMode: session.evaluationMode || (session.rubricEvaluation ? 'rubric' : session.evaluation ? 'classic' : null),
+        evaluation: session.evaluation ?? null,
+        rubricEvaluation: session.rubricEvaluation ?? null,
         messageCount: messages.length,
+        ...(testRunsBySession && {
+          testRunCount: testRuns?.testRunCount || 0,
+          testRuns: testRuns?.testRuns || [],
+        }),
         lastMessage: lastMessage
           ? {
             text: lastMessage.text,

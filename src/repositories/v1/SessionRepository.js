@@ -15,6 +15,10 @@ class SessionRepository {
     return await Session.findById(id).populate('messages');
   }
 
+  async findByRun(runId) {
+    return await Session.find({ run: runId }).sort({ stageIndex: 1, startedAt: 1, _id: 1 });
+  }
+
   async findByReplication(replicationId) {
     return await Session.find({ replication: replicationId, isTest: false });
   }
@@ -23,6 +27,11 @@ class SessionRepository {
     return await Session.find({ replication: replicationId, isTest: false })
       .populate('messages')
       .populate('user', 'email');
+  }
+
+  // Same session set as the conversations export, without loading messages.
+  async findByReplicationWithUser(replicationId) {
+    return await Session.find({ replication: replicationId, isTest: false }).populate('user', 'email');
   }
 
   async findByReplicationAndLeia(replicationId, leiaId) {
@@ -96,6 +105,15 @@ class SessionRepository {
     return await Session.findOneAndUpdate({ _id: id, finishedAt: null }, changes, { new: true });
   }
 
+  async recordDataUsageConsent(id, consentStatus, decidedAt) {
+    return await Session.findOneAndUpdate({
+      _id: id,
+      finishedAt: null,
+      'dataUsage.config.dataUsageConsentRequired': true,
+      'dataUsage.consentStatus': { $nin: ['accepted', 'declined', 'not_required'] },
+    }, { $set: { 'dataUsage.consentStatus': consentStatus, 'dataUsage.decidedAt': decidedAt } }, { new: true });
+  }
+
   async addMessage(id, messageId) {
     return await Session.findByIdAndUpdate(id, { $push: { messages: messageId } }, { new: true });
   }
@@ -106,7 +124,9 @@ class SessionRepository {
     if (Array.isArray(flags) && flags.length > 0) {
       update.$push = { supervisorFlags: { $each: flags } };
     }
-    return await Session.findByIdAndUpdate(id, update, { new: true });
+    return await Session.findOneAndUpdate(
+      { _id: id, 'dataUsage.automatedRemovalApplied': { $ne: true } }, update, { new: true }
+    );
   }
 
   // Clear a delivered student nudge. When `value` is given, only clear if the

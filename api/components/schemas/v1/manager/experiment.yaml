@@ -22,6 +22,10 @@ properties:
         id:
           type: string
           format: uuid
+        previousStageId:
+          type: string
+          format: uuid
+          nullable: true
         outputSources:
           type: object
           properties:
@@ -33,5 +37,20 @@ properties:
               type: string
               format: uuid
               nullable: true
+            problem:
+              type: string
+              nullable: true
+        previousConversation:
+          type: object
+          description: Optional workbench configuration allowing students in stages n>1 to review an earlier stage conversation.
+          properties:
+            enabled:
+              type: boolean
+            sourceStageId:
+              type: string
+              nullable: true
+            availability:
+              type: string
+              enum: [chat, editor, both]
         orchestration:
           $ref: './orchestration.yaml'
