@@ -1,7 +1,7 @@
 import axios from 'axios';
 
 class ManagerService {
-  async findAccessibleExperiments(authorization, lastActivityId, text, ownedOnly) {
+  async findAccessibleExperiments(authorization, lastActivityId, text, ownedOnly, published, standard, transcription, orderBy, lastValue) {
     const response = await axios.get(`${process.env.MANAGER_URL}/api/v1/experiments/accessible`, {
       headers: {
         'x-api-key': process.env.MANAGER_KEY,
@@ -11,6 +11,11 @@ class ManagerService {
         lastActivityId: lastActivityId || undefined,
         text: text || undefined,
         ownedOnly,
+        published,
+        standard,
+        transcription,
+        orderBy,
+        lastValue
       },
     });
     return response.data;

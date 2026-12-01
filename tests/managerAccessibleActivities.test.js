@@ -19,7 +19,17 @@ describe('Workbench accessible activities', () => {
     const spy = vi.spyOn(ManagerService, 'findAccessibleExperiments').mockResolvedValue(page);
     const res = { status: vi.fn().mockReturnThis(), json: vi.fn() };
     await getAllExperimentsByQuery({ auth: { payload: { role } }, headers: { authorization: 'Bearer token' }, query: {} }, res, vi.fn());
-    expect(spy).toHaveBeenCalledWith('Bearer token', undefined, undefined, undefined);
+    expect(spy).toHaveBeenCalledWith(
+      'Bearer token',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     expect(res.json).toHaveBeenCalledWith(page);
   });
   test('propagates Designer failures', async () => {
