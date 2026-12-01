@@ -132,3 +132,20 @@ describe('What a share link can change in its replication', () => {
     expect(sessionRepository.update).toHaveBeenLastCalledWith('sess-1', { score: 20 });
   });
 });
+
+describe('Session scores stay inside their replication', () => {
+  test.each([
+    ['its owner', bearer('owner')],
+    ['an administrator', bearer('admin-1', 'admin')],
+  ])('a replication does not give %s the sessions of another one', async (_label, headers) => {
+    const res = await patch('rep-1/sessions/sess-other/score', { score: 0 }, headers);
+    expect(res.status).toBe(404);
+    expect(sessionRepository.update).not.toHaveBeenCalled();
+  });
+
+  test('an unknown session is reported as not found', async () => {
+    const res = await patch('rep-1/sessions/missing/score', { score: 0 }, bearer('owner'));
+    expect(res.status).toBe(404);
+    expect(sessionRepository.update).not.toHaveBeenCalled();
+  });
+});

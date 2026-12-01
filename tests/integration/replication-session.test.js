@@ -314,3 +314,32 @@ test('sharing is persisted, scopes access to one replication and can be revoked'
   expect((await request(`/replications/${replication.id}/toggle-shared`, 'PATCH')).status).toBe(200);
   expect((await request(`/replications/${replication.id}?token=${shareToken}`, 'GET', undefined, null)).status).toBe(403);
 });
+
+test('a share link manages its replication but not its language, its scores or the sessions of another replication', async () => {
+  const replication = await Replication.create({ name: 'Share scope integration', experiment });
+  const unrelated = await Replication.create({ name: 'Share scope other', experiment });
+  const { shareToken } = await (await request(`/replications/${replication.id}/toggle-shared`, 'PATCH')).json();
+  const own = await Session.create({ replication: replication.id, leia: leiaConfigId });
+  const foreign = await Session.create({ replication: unrelated.id, leia: leiaConfigId });
+  const shared = (path, body) => request(`/replications/${replication.id}${path}?token=${shareToken}`, 'PATCH', body, null);
+  const owned = (path, body) => request(`/replications/${replication.id}${path}`, 'PATCH', body);
+  const score = async (session) => (await Session.findById(session.id)).score ?? null;
+
+  // The link still manages the replication it belongs to.
+  expect((await shared('/toggle-repeatable')).status).toBe(200);
+  expect((await Replication.findById(replication.id)).isRepeatable).toBe(!replication.isRepeatable);
+
+  // Language and scores stay with the owner and administrators.
+  expect((await shared('/language', { language: 'es' })).status).toBe(403);
+  expect((await shared(`/sessions/${own.id}/score`, { score: 1 })).status).toBe(403);
+  expect((await shared(`/sessions/${foreign.id}/score`, { score: 1 })).status).toBe(403);
+  expect((await Replication.findById(replication.id)).language).toBe(replication.language);
+  expect([await score(own), await score(foreign)]).toEqual([null, null]);
+
+  // The owner changes them, and a score only inside the replication of the request.
+  expect((await owned('/language', { language: 'es' })).status).toBe(200);
+  expect((await Replication.findById(replication.id)).language).toBe('es');
+  expect((await owned(`/sessions/${own.id}/score`, { score: 80 })).status).toBe(200);
+  expect((await owned(`/sessions/${foreign.id}/score`, { score: 0 })).status).toBe(404);
+  expect([await score(own), await score(foreign)]).toEqual([80, null]);
+});
