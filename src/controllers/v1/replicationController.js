@@ -361,9 +361,9 @@ export const downloadReplicationConversationsCSV = async (req, res, next) => {
 
 export const updateSessionScore = async (req, res, next) => {
   try {
-    const { sessionId } = req.params;
+    const { id, sessionId } = req.params;
     const value = await updateSessionScoreValidator.validateAsync(req.body, { abortEarly: false });
-    const updatedSession = await SessionService.saveScore(sessionId, value.score);
+    const updatedSession = await SessionService.saveScore(sessionId, value.score, id);
     res.json(updatedSession);
   } catch (err) {
     next(err);

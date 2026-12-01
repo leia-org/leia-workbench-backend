@@ -133,7 +133,14 @@ class SessionService {
     return await SessionRepository.update(id, { evaluation });
   }
 
-  async saveScore(id, score) {
+  async saveScore(id, score, replicationId) {
+    // The caller was authorized on replicationId only, so the session has to belong to it.
+    const session = await SessionRepository.findById(id);
+    if (!session || String(session.replication) !== String(replicationId)) {
+      const error = new Error('Session not found');
+      error.statusCode = 404;
+      throw error;
+    }
     return await SessionRepository.update(id, { score });
   }
 
