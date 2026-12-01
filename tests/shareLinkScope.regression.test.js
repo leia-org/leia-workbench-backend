@@ -24,6 +24,7 @@ import replicationRepository from '../src/repositories/v1/ReplicationRepository.
 import sessionRepository from '../src/repositories/v1/SessionRepository.js';
 import managerService from '../src/services/v1/ManagerService.js';
 import replicationRoutes from '../src/routes/v1/replicationRoutes.js';
+import { auth } from '../src/middlewares/auth.js';
 import errorHandler from '../src/middlewares/errorHandler.js';
 
 let server, baseUrl, replications, sessions;
@@ -49,7 +50,7 @@ const reserved = [
 
 beforeAll(async () => {
   const app = express();
-  app.use(express.json());
+  app.use(express.json(), auth);
   app.use('/api/v1/replications', replicationRoutes);
   app.use(errorHandler);
   await new Promise((resolve) => {
@@ -147,5 +148,33 @@ describe('Session scores stay inside their replication', () => {
     const res = await patch('rep-1/sessions/missing/score', { score: 0 }, bearer('owner'));
     expect(res.status).toBe(404);
     expect(sessionRepository.update).not.toHaveBeenCalled();
+  });
+});
+
+describe('Renaming a replication', () => {
+  const rename = (headers, query = '') => patch(`rep-1/name${query}`, { name: 'Renamed' }, headers);
+
+  test.each([
+    ['its owner', bearer('owner')],
+    ['an administrator', bearer('admin-1', 'admin')],
+  ])('%s renames it', async (_label, headers) => {
+    const res = await rename(headers);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ id: 'rep-1', name: 'Renamed' });
+  });
+
+  test.each([
+    ['on its own', ''],
+    ['holding the share link', shareQuery],
+  ])('another advanced account cannot rename it %s', async (_label, query) => {
+    const res = await rename(bearer('other-user'), query);
+    expect(res.status).toBe(403);
+    expect(replicationRepository.update).not.toHaveBeenCalled();
+  });
+
+  test('the share link alone cannot rename it', async () => {
+    const res = await rename({}, shareQuery);
+    expect(res.status).toBe(403);
+    expect(replicationRepository.update).not.toHaveBeenCalled();
   });
 });

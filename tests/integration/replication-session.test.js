@@ -343,3 +343,17 @@ test('a share link manages its replication but not its language, its scores or t
   expect((await owned(`/sessions/${foreign.id}/score`, { score: 0 })).status).toBe(404);
   expect([await score(own), await score(foreign)]).toEqual([80, null]);
 });
+
+test('only the owner or an administrator renames a replication', async () => {
+  const replication = await Replication.create({ name: 'Rename integration', experiment });
+  const sign = (role) => jwt.sign({ id: new mongoose.Types.ObjectId().toString(), role }, 'integration-signing-secret');
+  const rename = (name, authorization) => request(`/replications/${replication.id}/name`, 'PATCH', { name }, authorization);
+  const storedName = async () => (await Replication.findById(replication.id)).name;
+
+  expect((await rename('Renamed by a stranger', sign('advanced'))).status).toBe(403);
+  expect(await storedName()).toBe('Rename integration');
+  expect((await rename('Renamed by the owner')).status).toBe(200);
+  expect(await storedName()).toBe('Renamed by the owner');
+  expect((await rename('Renamed by an administrator', sign('admin'))).status).toBe(200);
+  expect(await storedName()).toBe('Renamed by an administrator');
+});

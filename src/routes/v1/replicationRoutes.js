@@ -38,7 +38,7 @@ const router = express.Router();
 router.post('/', requireAdvanced, createReplication);
 
 // PATCH
-router.patch('/:id/name', requireAdvanced, updateReplicationName);
+router.patch('/:id/name', requireAdvanced, authContext, requireReplicationManager, updateReplicationName);
 router.patch('/:id/regenerate-code', authContext, regenerateReplicationCode);
 router.patch('/:id/regenerate-share-token', requireAdvanced, regenerateReplicationShareToken);
 router.patch('/:id/toggle-active', authContext, toggleReplicationIsActive);
