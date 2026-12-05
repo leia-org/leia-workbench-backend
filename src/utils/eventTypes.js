@@ -1,10 +1,14 @@
 import Joi from 'joi';
-import { createHash } from 'crypto';
 
 // Registry of the student interaction events the workbench records. Every
 // event shares one envelope (see models/Event.js); what differs per type lives
 // here: who may send it and from where, its payload, whether it carries heavy
 // `content`, how consent applies and how many a session may store.
+//
+// Clipboard events never carry the text that was copied, cut or pasted, only
+// facts about it (length, lines, where, how, where it came from): data
+// protection does not allow keeping what the student moved through the
+// clipboard. A client that still sends the text has it dropped here.
 //
 // Adding a kind of event = adding an entry here (plus capturing it in the
 // frontend and rendering it for the instructor). Storage, ingestion, consent,
@@ -23,8 +27,8 @@ export const EVENT_SOURCES = [
 export const EVENT_ACTORS = ['student', 'leia'];
 export const EVENT_VIEWS = ['chat', 'edit'];
 
-// Heavy text of an event (code under test, clipboard text). Longer content is
-// cut and flagged, never rejected.
+// Heavy text of an event (the code under test of a test run). Longer content
+// is cut and flagged, never rejected.
 export const MAX_CONTENT_LENGTH = 60000;
 // Upper bounds of what one session may store. The ingest endpoint is
 // unauthenticated (the session id is the credential), so these cap it.
@@ -33,7 +37,6 @@ export const MAX_BATCH_EVENTS = 50;
 
 const MAX_RESULTS = 200;
 const MAX_STRING_LENGTH = 2000;
-const PREVIEW_LENGTH = 120;
 
 const SURFACES = EVENT_SOURCES.filter((source) => source !== 'page');
 
@@ -61,8 +64,6 @@ export function deriveOutcome(results, error) {
   const status = error ? 'error' : failed > 0 ? 'failed' : 'passed';
   return { passed, failed, total, status };
 }
-
-const normaliseLineEndings = (text) => text.replace(/\r\n?/g, '\n');
 
 const shortText = Joi.string().allow('', null).max(MAX_STRING_LENGTH);
 
@@ -110,11 +111,16 @@ function deriveTestRun(payload) {
   };
 }
 
+// What is known about a clipboard text without keeping it. The browser
+// measures it; the text itself never leaves the page.
 const clipboardFields = {
   // How the action was triggered, as far as the browser lets the client tell.
   method: Joi.string().valid('keyboard', 'menu', 'button', 'drop', 'unknown').default('unknown'),
-  // Length of the original text; larger than the stored content when it was cut.
-  length: Joi.number().integer().min(0),
+  // Characters of the text.
+  length: Joi.number().integer().min(0).required(),
+  // Lines of the text, whatever its line-ending style.
+  lines: Joi.number().integer().min(0),
+  // Monaco copied the whole line because nothing was selected.
   wholeLine: Joi.boolean(),
   // MIME types offered by the clipboard (e.g. text/html hints at a web page).
   clipboardTypes: Joi.array().items(Joi.string().max(100)).max(20),
@@ -125,6 +131,8 @@ const clipboardPayload = Joi.object(clipboardFields);
 const pastePayload = Joi.object({
   ...clipboardFields,
   // internal: the text matches something copied or cut inside the workbench.
+  // The browser decides it by comparing hashes it keeps on the student's
+  // device; only the verdict and the matching copy travel.
   origin: Joi.string().valid('internal', 'external', 'unknown').default('unknown'),
   match: Joi.object({
     clientEventId: Joi.string().max(100).required(),
@@ -135,30 +143,16 @@ const pastePayload = Joi.object({
   }),
 });
 
-// Server-side facts about clipboard text, so exports and lists need not load it.
-function deriveClipboard(payload, content) {
-  const raw = content || '';
-  // Lines, hash and preview ignore the line-ending style, so the same text
-  // copied from different places compares equal.
-  const text = normaliseLineEndings(raw);
-  return {
-    ...payload,
-    length: payload.length ?? raw.length,
-    lines: text ? text.split('\n').length : 0,
-    hash: createHash('sha256').update(text).digest('hex'),
-    preview: text.slice(0, PREVIEW_LENGTH),
-  };
-}
-
 const clipboardType = (payload) => ({
   // observational: recorded for research, so it follows the student's consent.
   consent: 'observational',
   cap: 300,
   sources: SURFACES,
   actors: ['student'],
-  content: 'optional',
+  // Metadata only: any text sent along is dropped.
+  content: 'none',
   payload,
-  derive: deriveClipboard,
+  derive: (value) => value,
 });
 
 const REGISTRY = {

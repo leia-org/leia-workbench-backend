@@ -3,7 +3,6 @@ import { eventBatchValidator, validateEvent } from '../src/validators/v1/eventVa
 import {
   EVENT_TYPES,
   MAX_BATCH_EVENTS,
-  MAX_CONTENT_LENGTH,
   deriveOutcome,
   getEventType,
   hasCodeEditorWidget,
@@ -15,6 +14,7 @@ const base = (overrides = {}) => ({
   type: 'clipboard_copy',
   source: 'code_editor',
   clientAt: '2026-11-26T10:00:00.000Z',
+  payload: { length: 3 },
   ...overrides,
 });
 
@@ -45,7 +45,7 @@ describe('registro de tipos de evento', () => {
 
 describe('validateEvent — sobre común', () => {
   test('acepta un evento mínimo y rellena los valores por defecto', () => {
-    const { event } = validateEvent(base({ content: 'abc', unknownField: 1 }));
+    const { event } = validateEvent(base({ unknownField: 1 }));
 
     expect(event).toMatchObject({
       clientEventId: 'evt-1',
@@ -53,8 +53,8 @@ describe('validateEvent — sobre común', () => {
       source: 'code_editor',
       actor: 'student',
       seq: 0,
-      content: 'abc',
       contentTruncated: false,
+      payload: { method: 'unknown', length: 3 },
     });
     expect(event.clientAt).toBeInstanceOf(Date);
     expect(event).not.toHaveProperty('unknownField');
@@ -68,7 +68,9 @@ describe('validateEvent — sobre común', () => {
     ['actor desconocido', { actor: 'teacher' }],
     ['superficie que no corresponde al tipo', { source: 'page' }],
     ['actor que no corresponde al tipo', { actor: 'leia' }],
-    ['payload con un valor fuera de lista', { payload: { method: 'telepathy' } }],
+    ['payload con un valor fuera de lista', { payload: { length: 3, method: 'telepathy' } }],
+    ['portapapeles sin longitud', { payload: { method: 'menu' } }],
+    ['portapapeles con líneas negativas', { payload: { length: 3, lines: -1 } }],
   ])('rechaza %s', (_label, override) => {
     const result = validateEvent(base(override));
     expect(result.rejected.reason).toBe('validation');
@@ -86,27 +88,20 @@ describe('validateEvent — sobre común', () => {
 });
 
 describe('validateEvent — por tipo', () => {
-  test('portapapeles: deriva longitud, líneas, hash y vista previa', () => {
+  test('portapapeles: solo metadatos; el texto que mande el cliente se descarta', () => {
     const { event } = validateEvent(
-      base({ type: 'clipboard_cut', content: 'a\r\nb\rc', payload: { method: 'menu', wholeLine: true, clipboardTypes: ['text/plain'] } })
+      base({
+        type: 'clipboard_cut',
+        content: 'a\r\nb\rc',
+        contentTruncated: true,
+        payload: { method: 'menu', length: 6, lines: 3, wholeLine: true, clipboardTypes: ['text/plain'], preview: 'a', hash: 'f00' },
+      })
     );
 
-    expect(event.payload).toMatchObject({ method: 'menu', wholeLine: true, length: 6, lines: 3, preview: 'a\nb\nc' });
-    expect(event.payload.hash).toMatch(/^[0-9a-f]{64}$/);
-    // Mismo texto con otros saltos de línea: mismo hash.
-    expect(validateEvent(base({ content: 'a\nb\nc' })).event.payload.hash).toBe(event.payload.hash);
-  });
-
-  test('portapapeles: el texto es opcional y la longitud original se respeta', () => {
-    const empty = validateEvent(base()).event;
-    expect(empty.content).toBeUndefined();
-    expect(empty.payload).toMatchObject({ method: 'unknown', length: 0, lines: 0, preview: '' });
-
-    const long = 'x'.repeat(MAX_CONTENT_LENGTH + 10);
-    const cut = validateEvent(base({ content: long, payload: { length: long.length } })).event;
-    expect(cut.content).toHaveLength(MAX_CONTENT_LENGTH);
-    expect(cut.contentTruncated).toBe(true);
-    expect(cut.payload.length).toBe(MAX_CONTENT_LENGTH + 10);
+    expect(event.content).toBeUndefined();
+    expect(event.contentTruncated).toBe(false);
+    expect(event.payload).toEqual({ method: 'menu', length: 6, lines: 3, wholeLine: true, clipboardTypes: ['text/plain'] });
+    expect(JSON.stringify(event)).not.toContain('a\\r\\nb');
   });
 
   test('pegado: origen y copia con la que coincide', () => {
@@ -116,6 +111,7 @@ describe('validateEvent — por tipo', () => {
         source: 'chat_input',
         content: 'x',
         payload: {
+          length: 1,
           method: 'drop',
           origin: 'internal',
           match: { clientEventId: 'copy-9', sessionId: 's0', source: 'notes', kind: 'trimmed', ageMs: 1200 },
@@ -123,9 +119,10 @@ describe('validateEvent — por tipo', () => {
       })
     );
     expect(event.payload).toMatchObject({ method: 'drop', origin: 'internal', match: { clientEventId: 'copy-9', source: 'notes' } });
+    expect(event.content).toBeUndefined();
 
-    expect(validateEvent(base({ type: 'clipboard_paste', content: 'x' })).event.payload.origin).toBe('unknown');
-    expect(validateEvent(base({ type: 'clipboard_copy', payload: { method: 'drop' } })).event.payload.method).toBe('drop');
+    expect(validateEvent(base({ type: 'clipboard_paste' })).event.payload.origin).toBe('unknown');
+    expect(validateEvent(base({ type: 'clipboard_copy', payload: { length: 0, method: 'drop' } })).event.payload.method).toBe('drop');
   });
 
   test('test run: exige código y resultados o error, y calcula el resultado', () => {

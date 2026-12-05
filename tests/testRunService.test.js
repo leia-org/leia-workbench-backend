@@ -11,7 +11,7 @@ vi.mock('../src/repositories/v1/EventRepository.js', () => ({
     findByReplication: vi.fn(),
     findUnreported: vi.fn(),
     countUnreported: vi.fn(),
-    create: vi.fn(),
+    insertMany: vi.fn(),
     markReported: vi.fn(),
   },
 }));
@@ -35,6 +35,9 @@ import TestRunService, {
   deriveOutcome,
   hasCodeEditorWidget,
 } from '../src/services/v1/TestRunService.js';
+
+// Documentos entregados a la escritura en bloque.
+const insertedDocs = () => EventRepository.insertMany.mock.calls.flatMap(([docs]) => docs);
 
 const codeEditorLeia = { leia: { spec: { problem: { spec: { widgets: [{ widgetType: 'codeEditor' }] } } } } };
 
@@ -91,10 +94,8 @@ beforeEach(() => {
   ReplicationRepository.findById.mockResolvedValue({ experiment: {} });
   EventRepository.findByClientEventIds.mockResolvedValue([]);
   EventRepository.countsByTypeForSession.mockResolvedValue({});
-  EventRepository.create.mockImplementation(async (data) => ({
-    ...data,
-    id: 'tr1',
-    createdAt: new Date('2026-11-13T10:00:00.000Z'),
+  EventRepository.insertMany.mockImplementation(async (docs) => ({
+    stored: docs.map((data) => ({ ...data, id: 'tr1', createdAt: new Date('2026-11-13T10:00:00.000Z') })),
   }));
 });
 
@@ -103,7 +104,7 @@ describe('record — un test run se guarda como evento test_run', () => {
     const { run, created } = await TestRunService.record('s1', { ...payload, passed: 99, status: 'passed' });
 
     expect(created).toBe(true);
-    expect(EventRepository.create).toHaveBeenCalledWith(
+    expect(insertedDocs()).toEqual([
       expect.objectContaining({
         session: 's1',
         replication: 'rep1',
@@ -113,8 +114,8 @@ describe('record — un test run se guarda como evento test_run', () => {
         clientEventId: 'run-1',
         content: 'function twoSum() {}',
         payload: expect.objectContaining({ passed: 1, failed: 1, total: 2, status: 'failed', language: 'javascript' }),
-      })
-    );
+      }),
+    ]);
     expect(run).toMatchObject({
       id: 'tr1',
       trigger: 'student',
@@ -167,12 +168,13 @@ describe('record — un test run se guarda como evento test_run', () => {
     expect(result.created).toBe(false);
     expect(result.run).toMatchObject({ id: 'e1', code: 'stored code', status: 'failed' });
     expect(EventRepository.findBySessionAndClientEventId).toHaveBeenCalledWith('s1', 'run-1', { withContent: true });
-    expect(EventRepository.create).not.toHaveBeenCalled();
+    expect(insertedDocs()).toEqual([]);
     expect(emitToReplication).not.toHaveBeenCalled();
   });
 
   test('una carrera entre dos envíos iguales se resuelve con la ejecución ya guardada', async () => {
-    EventRepository.create.mockRejectedValue(Object.assign(new Error('duplicate'), { code: 11000 }));
+    // El índice único lo dejó fuera: otra petición lo guardó antes.
+    EventRepository.insertMany.mockResolvedValue({ stored: [] });
     EventRepository.findBySessionAndClientEventId.mockResolvedValue(runEvent());
 
     await expect(TestRunService.record('s1', payload)).resolves.toMatchObject({ created: false, run: { id: 'e1' } });
@@ -188,7 +190,7 @@ describe('record — un test run se guarda como evento test_run', () => {
     await expect(
       TestRunService.record('s1', { ...payload, clientRunAt: new Date(Date.now() - 60000) })
     ).rejects.toMatchObject({ statusCode: 403 });
-    expect(EventRepository.create).not.toHaveBeenCalled();
+    expect(insertedDocs()).toEqual([]);
   });
 
   test('rechaza mientras el consentimiento de uso de datos está pendiente', async () => {
@@ -207,7 +209,7 @@ describe('record — un test run se guarda como evento test_run', () => {
   test('rechaza al superar el tope de ejecuciones por sesión', async () => {
     EventRepository.countsByTypeForSession.mockResolvedValue({ test_run: 300 });
     await expect(TestRunService.record('s1', payload)).rejects.toMatchObject({ statusCode: 429 });
-    expect(EventRepository.create).not.toHaveBeenCalled();
+    expect(insertedDocs()).toEqual([]);
   });
 
   test('rechaza un informe inválido', async () => {

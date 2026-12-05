@@ -21,6 +21,7 @@ import { auth, requireAdvanced } from './middlewares/auth.js';
 import { initializeSocket } from './socket/index.js';
 import LukeService from './services/v1/LukeService.js';
 import { startConversationRemoval } from './services/v1/ConversationRemovalService.js';
+import EventService from './services/v1/EventService.js';
 
 const app = express();
 const httpServer = createServer(app);
@@ -81,9 +82,14 @@ const startServer = async () => {
     const gracefulShutdown = () => {
       stopConversationRemoval();
       logger.info('Shutting down server...');
+      // Interaction events still waiting for their bulk write are stored
+      // before the process goes.
+      const eventsFlushed = EventService.buffer.close();
       httpServer.close(() => {
-        logger.info('Server has been shut down');
-        process.exit(0);
+        eventsFlushed.then(() => {
+          logger.info('Server has been shut down');
+          process.exit(0);
+        });
       });
 
       setTimeout(() => {

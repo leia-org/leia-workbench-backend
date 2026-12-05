@@ -3,8 +3,9 @@ description: >
   One student interaction event: a test run of the code editor, a copy / cut /
   paste, leaving or returning to the page. Events are reported by the browser
   of the student; the server derives part of `payload` and places the event on
-  its own clock (`at`). `content` (code under test, clipboard text) is only
-  returned by the single-event endpoint.
+  its own clock (`at`). `content` (the code under test of a test run) is only
+  returned by the single-event endpoint. Clipboard events never keep the text
+  that was copied, cut or pasted: only metadata about it.
 properties:
   id:
     type: string
@@ -38,12 +39,12 @@ properties:
     description: >
       Light, type-specific data. test_run: language, fnName, results, error,
       durationMs, status, passed, failed, total. clipboard_*: method, length,
-      lines, hash, preview, wholeLine, clipboardTypes; clipboard_paste adds
-      origin (internal | external | unknown) and match (the copy it comes
-      from). page_leave: reason. page_return: awayMs, reason, becameHidden.
+      lines, wholeLine, clipboardTypes; clipboard_paste adds origin
+      (internal | external | unknown, decided in the browser) and match (the
+      copy it comes from). Never the text. page_leave: reason. page_return: awayMs, reason, becameHidden.
   content:
     type: string
-    description: Code under test or clipboard text. Only in the single-event endpoint.
+    description: Code under test of a test run. Only in the single-event endpoint.
   hasContent:
     type: boolean
   contentTruncated:

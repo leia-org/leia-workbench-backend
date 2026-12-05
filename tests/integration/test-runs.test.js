@@ -167,8 +167,8 @@ test('instructors read summaries in lists, code on demand and a CSV; students an
   expect(csv.split('\n')[0]).toBe(
     'Session ID,Run ID,Stage,User,Test Run ID,Run Number,Timestamp,Trigger,Language,Function,Status,Passed,Failed,Total,Duration Ms,Error,Failed Tests,Results JSON,Reported To LEIA At,Code Truncated,Code'
   );
-  // Run ID (the activity run) and Stage are empty for a session outside the staged model.
-  expect(csv).toContain(`${sessionId},,,reader@example.com,`);
+  // Since the staged model every session belongs to an activity run and a stage.
+  expect(csv).toMatch(new RegExp(`${sessionId},[0-9a-f]{24},1/1,reader@example\\.com,`));
   expect(csv).toContain(',failed,1,1,2,12,,empty list,');
   expect(csv).toContain(',error,0,0,0,12,SyntaxError: Unexpected token,,[],,FALSE,');
   expect(csv).toContain('"function twoSum(nums, target) {\n  return ""a, b"";\n}\n"');

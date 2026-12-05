@@ -36,8 +36,9 @@ const eventSchema = new Schema(
 
     // Light, type-specific data. Safe for lists and live updates.
     payload: { type: Schema.Types.Mixed, default: {} },
-    // Heavy text (code under test, clipboard text). Never selected unless
-    // asked for, so it cannot reach a list, a socket or a log by accident.
+    // Heavy text: the code under test of a test run. Clipboard events never
+    // have any (see utils/eventTypes.js). Never selected unless asked for, so
+    // it cannot reach a list, a socket or a log by accident.
     content: { type: String, select: false },
     hasContent: { type: Boolean, default: false },
     contentTruncated: { type: Boolean, default: false },

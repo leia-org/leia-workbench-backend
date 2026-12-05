@@ -70,9 +70,22 @@ class EventRepository {
 
   // WRITE METHODS
 
-  async create(eventData) {
-    const event = new Event(eventData);
-    return await event.save();
+  // Stores several events with one write. An event the session already has
+  // (unique session + clientEventId: a resent batch, or two requests racing)
+  // is left out of `stored`, not an error; any other failure is thrown.
+  async insertMany(eventsData) {
+    if (eventsData.length === 0) return { stored: [] };
+    try {
+      const stored = await Event.insertMany(eventsData, { ordered: false });
+      return { stored };
+    } catch (err) {
+      // One error or several, depending on the driver path.
+      const writeErrors = [].concat(err?.writeErrors ?? []);
+      const onlyDuplicates =
+        writeErrors.length > 0 && writeErrors.every((writeError) => (writeError.code ?? writeError.err?.code) === 11000);
+      if (!onlyDuplicates) throw err;
+      return { stored: err.insertedDocs ?? [] };
+    }
   }
 
   // Events received after `upTo` stay pending: they were not part of the note.

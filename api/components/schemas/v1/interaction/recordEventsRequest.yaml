@@ -45,6 +45,8 @@ properties:
           additionalProperties: true
         content:
           type: string
-          description: Code under test or clipboard text. Cut at 60000 characters and flagged.
+          description: >
+            Code under test (test_run only; ignored for every other type, so a
+            clipboard text is never stored). Cut at 60000 characters and flagged.
         contentTruncated:
           type: boolean

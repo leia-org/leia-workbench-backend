@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import EventRepository from '../../repositories/v1/EventRepository.js';
 import SessionRepository from '../../repositories/v1/SessionRepository.js';
 import ReplicationRepository from '../../repositories/v1/ReplicationRepository.js';
@@ -8,6 +9,7 @@ import { assertConsentDecided } from '../../utils/dataUsage.js';
 import { csvRow } from '../../utils/csv.js';
 import { toTestRun } from '../../utils/testRunView.js';
 import logger from '../../utils/logger.js';
+import { createEventBuffer } from './EventBuffer.js';
 
 // The tail of the client queue may arrive just after the session finished
 // (the last batch races with the finish request). Such events are kept only
@@ -34,8 +36,6 @@ export const EVENTS_CSV_HEADER = [
   'Matched Source',
   'Length',
   'Lines',
-  'Truncated',
-  'Hash',
   'Away Ms',
   'Reason',
   'Status',
@@ -44,7 +44,6 @@ export const EVENTS_CSV_HEADER = [
   'Total',
   'Duration Ms',
   'Reported To LEIA At',
-  'Text',
   'Payload JSON',
 ];
 
@@ -100,11 +99,70 @@ function stageLabel(session, stages, stageIndexById) {
 }
 
 class EventService {
+  constructor() {
+    // Observational events wait here for a bulk write; see `accept`.
+    this.buffer = createEventBuffer({
+      store: (sessionId, items) => this.recordReceived(sessionId, items),
+    });
+  }
+
   // WRITE METHODS
 
   /**
-   * Stores a batch of events reported by the student's browser. Each event
-   * gets its own outcome, so one that cannot be stored never fails the rest:
+   * Takes a batch reported by the student's browser (POST …/events) and
+   * answers without waiting for the database whenever it can:
+   * - events the activity itself relies on (`consent: 'functional'`, i.e.
+   *   test runs, which the LEIA is told about with the next message) are
+   *   stored before answering;
+   * - the rest (clipboard, page presence) go to the buffer and are written in
+   *   bulk within a couple of seconds.
+   * Duplicates (a batch sent twice) are resolved when written, by
+   * clientEventId.
+   *
+   * @returns {Promise<{ accepted: number, rejected: object[] }>}
+   */
+  async accept(sessionId, batch, { now = new Date() } = {}) {
+    if (!mongoose.isValidObjectId(sessionId)) throw httpError('Session not found', 404);
+
+    const functional = [];
+    const observational = [];
+    const rejected = [];
+    for (const raw of Array.isArray(batch?.events) ? batch.events : []) {
+      const entry = validateEvent(raw);
+      if (!entry.event) {
+        rejected.push({ clientEventId: entry.clientEventId, ...entry.rejected });
+        continue;
+      }
+      const item = { event: entry.event, sentAt: batch?.sentAt, receivedAt: now };
+      if (getEventType(entry.event.type).consent === 'functional') functional.push(item);
+      else observational.push(item);
+    }
+
+    let accepted = 0;
+    if (functional.length > 0) {
+      const { results } = await this.recordReceived(sessionId, functional);
+      for (const result of results) {
+        if (result.status === 'rejected') rejected.push({ clientEventId: result.clientEventId, reason: result.reason });
+        else accepted += 1;
+      }
+    }
+    if (observational.length > 0) {
+      const buffered = this.buffer.enqueue(
+        sessionId,
+        observational.map((item) => item.event),
+        { sentAt: batch?.sentAt, receivedAt: now }
+      );
+      accepted += buffered.accepted;
+      for (const item of observational.slice(buffered.accepted)) {
+        rejected.push({ clientEventId: item.event.clientEventId, reason: 'busy' });
+      }
+    }
+    return { accepted, rejected };
+  }
+
+  /**
+   * Stores a batch of events right away. Each event gets its own outcome, so
+   * one that cannot be stored never fails the rest:
    *   stored | duplicate | skipped (not recorded by design) | rejected.
    *
    * @param {string} sessionId
@@ -116,14 +174,32 @@ class EventService {
    *   the created documents (with content) for callers in this process.
    */
   async recordBatch(sessionId, batch, { now = new Date(), finishedGraceMs = FINISHED_GRACE_MS } = {}) {
+    const items = (Array.isArray(batch?.events) ? batch.events : []).map((raw) => {
+      const entry = validateEvent(raw);
+      return entry.event ? { event: entry.event, sentAt: batch?.sentAt, receivedAt: now } : { invalid: entry };
+    });
+    return await this.recordReceived(sessionId, items, { finishedGraceMs });
+  }
+
+  /**
+   * Stores validated events of one session with a single bulk write. Each item
+   * carries the times of the request that brought it (`sentAt` on the client
+   * clock, `receivedAt` on the server's), which place it on the server clock
+   * and decide whether it arrived in time; `{ invalid }` items are reported as
+   * rejected.
+   *
+   * @param {string} sessionId
+   * @param {Array<{ event: object, sentAt?: Date|string, receivedAt: Date } | { invalid: object }>} items
+   * @param {object} [options]
+   * @param {number} [options.finishedGraceMs]
+   * @returns {Promise<{ results: object[], stored: object[] }>}
+   */
+  async recordReceived(sessionId, items, { finishedGraceMs = FINISHED_GRACE_MS } = {}) {
     const session = await SessionRepository.findById(sessionId);
     if (!session) throw httpError('Session not found', 404);
     assertConsentDecided(session);
 
-    const rawEvents = Array.isArray(batch?.events) ? batch.events : [];
-    const validated = rawEvents.map(validateEvent);
-    const candidates = validated.filter((entry) => entry.event).map((entry) => entry.event);
-
+    const candidates = items.filter((item) => item.event).map((item) => item.event);
     const [counts, known] = await Promise.all([
       EventRepository.countsByTypeForSession(session.id),
       EventRepository.findByClientEventIds(
@@ -146,40 +222,43 @@ class EventService {
     const declined = hasDeclinedConsent(session);
     const finishedAt = session.finishedAt ? new Date(session.finishedAt).getTime() : null;
     const seenInBatch = new Set();
-    const results = [];
-    const stored = [];
+    const results = new Array(items.length);
+    // Events that passed every check, with the slot of their result.
+    const toStore = [];
 
-    for (const entry of validated) {
-      if (entry.rejected) {
-        results.push({ clientEventId: entry.clientEventId, status: 'rejected', ...entry.rejected });
+    for (const [index, item] of items.entries()) {
+      if (item.invalid) {
+        results[index] = { clientEventId: item.invalid.clientEventId, status: 'rejected', ...item.invalid.rejected };
         continue;
       }
-      const event = entry.event;
+      const { event, sentAt, receivedAt } = item;
       const { clientEventId } = event;
       const definition = getEventType(event.type);
 
       const previous = knownById.get(clientEventId);
       if (previous || seenInBatch.has(clientEventId)) {
-        results.push({
+        results[index] = {
           clientEventId,
           status: 'duplicate',
           ...(previous ? { id: String(previous.id), at: previous.at } : {}),
-        });
+        };
         continue;
       }
       seenInBatch.add(clientEventId);
 
       if (definition.consent === 'observational' && (declined || session.isTest)) {
-        results.push({ clientEventId, status: 'skipped', reason: declined ? 'consent_declined' : 'test_session' });
+        results[index] = { clientEventId, status: 'skipped', reason: declined ? 'consent_declined' : 'test_session' };
         continue;
       }
 
-      const at = eventTime(event.clientAt, batch?.sentAt, now, session);
+      const at = eventTime(event.clientAt, sentAt, receivedAt, session);
       if (finishedAt !== null) {
         const inGrace =
-          finishedGraceMs > 0 && at.getTime() <= finishedAt && now.getTime() - finishedAt <= finishedGraceMs;
+          finishedGraceMs > 0 &&
+          at.getTime() <= finishedAt &&
+          receivedAt.getTime() - finishedAt <= finishedGraceMs;
         if (!inGrace) {
-          results.push({ clientEventId, status: 'rejected', reason: 'session_finished' });
+          results[index] = { clientEventId, status: 'rejected', reason: 'session_finished' };
           continue;
         }
       }
@@ -187,19 +266,21 @@ class EventService {
       if (definition.guard) {
         const reason = definition.guard({ session, leia: definition.needsLeia ? await loadLeia() : null });
         if (reason) {
-          results.push({ clientEventId, status: 'rejected', reason });
+          results[index] = { clientEventId, status: 'rejected', reason };
           continue;
         }
       }
 
       if ((counts[event.type] || 0) >= definition.cap || total >= MAX_EVENTS_PER_SESSION) {
-        results.push({ clientEventId, status: 'rejected', reason: 'cap_reached' });
+        results[index] = { clientEventId, status: 'rejected', reason: 'cap_reached' };
         continue;
       }
 
-      let created;
-      try {
-        created = await EventRepository.create({
+      counts[event.type] = (counts[event.type] || 0) + 1;
+      total += 1;
+      toStore.push({
+        index,
+        data: {
           session: session.id,
           replication: session.replication,
           run: session.run,
@@ -217,20 +298,21 @@ class EventService {
           clientAt: event.clientAt,
           seq: event.seq,
           at,
-        });
-      } catch (err) {
-        // The same event raced in through another request.
-        if (err?.code === 11000) {
-          results.push({ clientEventId, status: 'duplicate' });
-          continue;
-        }
-        throw err;
-      }
+        },
+      });
+    }
 
-      counts[event.type] = (counts[event.type] || 0) + 1;
-      total += 1;
-      stored.push(created);
-      results.push({ clientEventId, status: 'stored', id: String(created.id), at: created.at });
+    const { stored } = await EventRepository.insertMany(toStore.map(({ data }) => data));
+    const storedById = new Map(stored.map((doc) => [doc.clientEventId, doc]));
+    for (const { index, data } of toStore) {
+      const created = storedById.get(data.clientEventId);
+      if (created) {
+        results[index] = { clientEventId: data.clientEventId, status: 'stored', id: String(created.id), at: created.at };
+      } else {
+        // The same event raced in through another request.
+        counts[data.type] -= 1;
+        results[index] = { clientEventId: data.clientEventId, status: 'duplicate' };
+      }
     }
 
     // Test sessions are hidden from the monitoring views, so nothing is pushed.
@@ -299,7 +381,7 @@ class EventService {
     return events.map(toSummary);
   }
 
-  // One event with its content (code or clipboard text).
+  // One event with its content (the code of a test run; other events have none).
   async findOne(replicationId, sessionId, eventId) {
     const event = await EventRepository.findOneWithContent(eventId, sessionId, replicationId);
     if (!event) throw httpError('Event not found', 404);
@@ -308,13 +390,14 @@ class EventService {
   }
 
   // One row per event. Driven by the non-test session list, and without the
-  // sessions that declined data usage, like the conversations export. Clipboard
-  // text goes in `Text`; the code of a test run stays in the test-runs export.
+  // sessions that declined data usage, like the conversations export. No text
+  // at all: clipboard events have none, and the code of a test run stays in
+  // the test-runs export.
   async getReplicationCSV(replicationId) {
     const [replication, storedSessions, events] = await Promise.all([
       ReplicationRepository.findById(replicationId),
       SessionRepository.findByReplicationWithUser(replicationId),
-      EventRepository.findByReplication(replicationId, { withContent: true }),
+      EventRepository.findByReplication(replicationId),
     ]);
     const sessions = storedSessions.filter((session) => session.dataUsage?.consentStatus !== 'declined');
     const stages = replication?.experiment?.stages || [];
@@ -335,7 +418,6 @@ class EventService {
 
       (bySession.get(String(session.id)) || []).forEach((event, index) => {
         const payload = event.payload || {};
-        const isClipboard = event.type.startsWith('clipboard_');
         csv += csvRow([
           session.id,
           runId,
@@ -356,8 +438,6 @@ class EventService {
           payload.match?.source ?? '',
           payload.length ?? '',
           payload.lines ?? '',
-          event.hasContent ? (event.contentTruncated ? 'TRUE' : 'FALSE') : '',
-          payload.hash ?? '',
           payload.awayMs ?? '',
           payload.reason ?? '',
           payload.status ?? '',
@@ -366,7 +446,6 @@ class EventService {
           payload.total ?? '',
           payload.durationMs ?? '',
           toIso(event.reportedToLeiaAt),
-          isClipboard ? event.content || '' : '',
           JSON.stringify(payload),
         ]);
       });

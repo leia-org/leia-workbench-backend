@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeEach, vi } from 'vitest';
+import { describe, expect, test, beforeEach, afterEach, vi } from 'vitest';
 
 // Aislamos el servicio de la base de datos y de los sockets.
 vi.mock('../src/repositories/v1/EventRepository.js', () => ({
@@ -10,7 +10,7 @@ vi.mock('../src/repositories/v1/EventRepository.js', () => ({
     findBySession: vi.fn(),
     findOneWithContent: vi.fn(),
     findByReplication: vi.fn(),
-    create: vi.fn(),
+    insertMany: vi.fn(),
     deleteBySession: vi.fn(),
   },
 }));
@@ -50,8 +50,7 @@ const paste = (overrides = {}) => ({
   source: 'chat_input',
   clientAt: '2026-11-26T10:29:50.000Z',
   seq: 1,
-  payload: { method: 'keyboard', origin: 'external' },
-  content: 'line one\r\nline two',
+  payload: { method: 'keyboard', origin: 'external', length: 18, lines: 2 },
   ...overrides,
 });
 const testRun = (overrides = {}) => ({
@@ -72,6 +71,8 @@ const testRun = (overrides = {}) => ({
   content: 'function twoSum() {}',
   ...overrides,
 });
+// Documents handed to the bulk write, across calls.
+const created = () => EventRepository.insertMany.mock.calls.flatMap(([docs]) => docs);
 const record = (events, options = {}) =>
   EventService.recordBatch('s1', { sentAt: '2026-11-26T10:30:00.000Z', events }, { now, ...options });
 
@@ -82,35 +83,29 @@ beforeEach(() => {
   ReplicationRepository.findLeia.mockResolvedValue(codeEditorLeia);
   EventRepository.countsByTypeForSession.mockResolvedValue({});
   EventRepository.findByClientEventIds.mockResolvedValue([]);
-  let created = 0;
-  EventRepository.create.mockImplementation(async (data) => ({ ...data, id: `e${++created}`, createdAt: now }));
+  let stored = 0;
+  EventRepository.insertMany.mockImplementation(async (docs) => ({
+    stored: docs.map((data) => ({ ...data, id: `e${++stored}`, createdAt: now })),
+  }));
 });
 
 describe('recordBatch — guardado de un lote de eventos', () => {
-  test('guarda un pegado con los datos derivados y avisa al dashboard sin el texto', async () => {
+  test('guarda un pegado con sus metadatos, en una sola escritura, y avisa al dashboard', async () => {
     const { results } = await record([paste()]);
 
     expect(results).toEqual([{ clientEventId: 'paste-1', status: 'stored', id: 'e1', at: expect.any(Date) }]);
-    expect(EventRepository.create).toHaveBeenCalledWith(
+    expect(EventRepository.insertMany).toHaveBeenCalledTimes(1);
+    expect(created()).toEqual([
       expect.objectContaining({
         session: 's1',
         replication: 'rep1',
         type: 'clipboard_paste',
         source: 'chat_input',
         actor: 'student',
-        content: 'line one\r\nline two',
-        hasContent: true,
-        contentTruncated: false,
-        payload: expect.objectContaining({
-          method: 'keyboard',
-          origin: 'external',
-          length: 18,
-          lines: 2,
-          preview: 'line one\nline two',
-          hash: expect.stringMatching(/^[0-9a-f]{64}$/),
-        }),
-      })
-    );
+        hasContent: false,
+        payload: { method: 'keyboard', origin: 'external', length: 18, lines: 2 },
+      }),
+    ]);
 
     expect(emitToReplication).toHaveBeenCalledTimes(1);
     const [replicationId, event, data] = emitToReplication.mock.calls[0];
@@ -120,7 +115,24 @@ describe('recordBatch — guardado de un lote de eventos', () => {
     expect(data.counts).toEqual({ clipboard_paste: 1 });
     expect(data.events).toHaveLength(1);
     expect(data.events[0]).not.toHaveProperty('content');
-    expect(JSON.stringify(data)).not.toContain('line one\\r\\nline two');
+  });
+
+  test('nunca guarda el texto del portapapeles, aunque el cliente lo mande', async () => {
+    const secret = 'line one\r\nline two';
+    await record([
+      paste({ content: secret, payload: { method: 'keyboard', length: 18, lines: 2, preview: 'line one', hash: 'abc' } }),
+      { ...paste({ type: 'clipboard_copy', content: secret }), payload: { method: 'menu', length: 18 } },
+    ]);
+
+    expect(created()).toHaveLength(2);
+    for (const doc of created()) {
+      expect(doc.content).toBeUndefined();
+      expect(doc.hasContent).toBe(false);
+      expect(doc.payload).not.toHaveProperty('preview');
+      expect(doc.payload).not.toHaveProperty('hash');
+    }
+    expect(JSON.stringify(created())).not.toContain('line one');
+    expect(JSON.stringify(emitToReplication.mock.calls)).not.toContain('line one');
   });
 
   test('copia en el evento la posición de la sesión en la actividad', async () => {
@@ -128,9 +140,7 @@ describe('recordBatch — guardado de un lote de eventos', () => {
 
     await record([paste()]);
 
-    expect(EventRepository.create).toHaveBeenCalledWith(
-      expect.objectContaining({ run: 'run1', stageId: 'stage-2', stageIndex: 1 })
-    );
+    expect(created()[0]).toEqual(expect.objectContaining({ run: 'run1', stageId: 'stage-2', stageIndex: 1 }));
   });
 
   test('sitúa el evento en el reloj del servidor aunque el lote llegue tarde o el reloj del cliente esté desfasado', async () => {
@@ -140,27 +150,28 @@ describe('recordBatch — guardado de un lote de eventos', () => {
       { sentAt: '2026-11-26T11:30:00.000Z', events: [paste({ clientAt: '2026-11-26T11:29:50.000Z' })] },
       { now }
     );
-    expect(EventRepository.create.mock.calls[0][0].at).toEqual(new Date('2026-11-26T10:29:50.000Z'));
+    expect(created()[0].at).toEqual(new Date('2026-11-26T10:29:50.000Z'));
 
     // Nunca en el futuro ni antes de que empezara la sesión.
     await record([paste({ clientAt: '2026-11-26T10:40:00.000Z' }), paste({ clientAt: '2026-11-26T09:00:00.000Z' })]);
-    expect(EventRepository.create.mock.calls[1][0].at).toEqual(now);
-    expect(EventRepository.create.mock.calls[2][0].at).toEqual(startedAt);
+    expect(created()[1].at).toEqual(now);
+    expect(created()[2].at).toEqual(startedAt);
   });
 
   test('sin hora de envío usa la de recepción', async () => {
     await EventService.recordBatch('s1', { events: [paste()] }, { now });
-    expect(EventRepository.create.mock.calls[0][0].at).toEqual(now);
+    expect(created()[0].at).toEqual(now);
   });
 
   test('un test run se guarda con el resultado calculado en el servidor y mantiene su aviso propio', async () => {
     const { results } = await record([testRun({ payload: { ...testRun().payload, passed: 99, status: 'passed' } })]);
 
     expect(results[0].status).toBe('stored');
-    expect(EventRepository.create).toHaveBeenCalledWith(
+    expect(created()[0]).toEqual(
       expect.objectContaining({
         type: 'test_run',
         content: 'function twoSum() {}',
+        hasContent: true,
         payload: expect.objectContaining({ passed: 1, failed: 1, total: 2, status: 'failed' }),
       })
     );
@@ -186,18 +197,17 @@ describe('recordBatch — guardado de un lote de eventos', () => {
       ['bad-type', 'rejected', 'unknown_type'],
       [null, 'rejected', 'validation'],
     ]);
-    expect(EventRepository.create).toHaveBeenCalledTimes(1);
+    expect(created()).toHaveLength(1);
     expect(JSON.stringify(results)).not.toContain('secret pasted text');
   });
 
-  test('recorta el contenido demasiado largo y lo marca, conservando la longitud original', async () => {
+  test('recorta el código demasiado largo de un test run y lo marca', async () => {
     const long = 'x'.repeat(MAX_CONTENT_LENGTH + 500);
-    await record([paste({ content: long, payload: { method: 'keyboard', length: long.length } })]);
+    await record([testRun({ content: long })]);
 
-    const stored = EventRepository.create.mock.calls[0][0];
+    const stored = created()[0];
     expect(stored.content).toHaveLength(MAX_CONTENT_LENGTH);
     expect(stored.contentTruncated).toBe(true);
-    expect(stored.payload.length).toBe(MAX_CONTENT_LENGTH + 500);
   });
 
   test('un evento ya guardado o repetido en el lote no se duplica', async () => {
@@ -215,15 +225,31 @@ describe('recordBatch — guardado de un lote de eventos', () => {
       expect.objectContaining({ clientEventId: 'twice', status: 'stored' }),
       { clientEventId: 'twice', status: 'duplicate' },
     ]);
-    expect(EventRepository.create).toHaveBeenCalledTimes(1);
+    expect(created()).toHaveLength(1);
   });
 
   test('una carrera entre dos envíos iguales se resuelve como duplicado', async () => {
-    EventRepository.create.mockRejectedValue(Object.assign(new Error('duplicate'), { code: 11000 }));
+    // El índice único dejó fuera uno de los dos; el otro sí se guardó.
+    EventRepository.insertMany.mockImplementation(async (docs) => ({
+      stored: docs.filter((doc) => doc.clientEventId !== 'raced').map((doc) => ({ ...doc, id: 'e9', createdAt: now })),
+    }));
 
-    const { results } = await record([paste({ clientEventId: 'raced' })]);
+    const { results } = await record([paste({ clientEventId: 'raced' }), paste({ clientEventId: 'fresh' })]);
 
-    expect(results).toEqual([{ clientEventId: 'raced', status: 'duplicate' }]);
+    expect(results).toEqual([
+      { clientEventId: 'raced', status: 'duplicate' },
+      expect.objectContaining({ clientEventId: 'fresh', status: 'stored', id: 'e9' }),
+    ]);
+    expect(emitToReplication.mock.calls[0][2].counts).toEqual({ clipboard_paste: 1 });
+  });
+
+  test('si nada pasa los controles no escribe ni avisa', async () => {
+    EventRepository.insertMany.mockResolvedValue({ stored: [] });
+    SessionRepository.findById.mockResolvedValue({ ...session, isTest: true });
+
+    await record([paste()]);
+
+    expect(created()).toEqual([]);
     expect(emitToReplication).not.toHaveBeenCalled();
   });
 
@@ -233,12 +259,97 @@ describe('recordBatch — guardado de un lote de eventos', () => {
   });
 });
 
+describe('accept — respuesta inmediata y escritura en bloque', () => {
+  const sessionId = '64b7f0c2a1b2c3d4e5f60718';
+  const sentAt = '2026-11-26T10:30:00.000Z';
+
+  beforeEach(() => {
+    SessionRepository.findById.mockResolvedValue({ ...session, id: sessionId });
+  });
+  afterEach(async () => {
+    await EventService.buffer.flush();
+  });
+
+  test('guarda los test runs antes de responder y deja el resto en el búfer', async () => {
+    const result = await EventService.accept(
+      sessionId,
+      { sentAt, events: [paste({ clientEventId: 'p' }), testRun({ clientEventId: 'r' })] },
+      { now }
+    );
+
+    expect(result).toEqual({ accepted: 2, rejected: [] });
+    expect(created().map((doc) => doc.clientEventId)).toEqual(['r']);
+    expect(EventService.buffer.size).toBe(1);
+
+    await EventService.buffer.flush();
+    expect(created().map((doc) => doc.clientEventId)).toEqual(['r', 'p']);
+    expect(EventService.buffer.size).toBe(0);
+  });
+
+  test('varios lotes de una sesión se escriben juntos y uno repetido no se guarda dos veces', async () => {
+    const batch = { sentAt, events: [paste({ clientEventId: 'p1' }), paste({ clientEventId: 'p2' })] };
+    await EventService.accept(sessionId, batch, { now });
+    await EventService.accept(sessionId, batch, { now });
+    await EventService.accept(sessionId, { sentAt, events: [paste({ clientEventId: 'p3' })] }, { now });
+
+    await EventService.buffer.flush();
+
+    expect(EventRepository.insertMany).toHaveBeenCalledTimes(1);
+    expect(created().map((doc) => doc.clientEventId)).toEqual(['p1', 'p2', 'p3']);
+  });
+
+  test('lista los eventos inválidos sin leer la base de datos', async () => {
+    const result = await EventService.accept(
+      sessionId,
+      { sentAt, events: [paste({ clientEventId: 'ok' }), paste({ clientEventId: 'bad', source: 'page' })] },
+      { now }
+    );
+
+    expect(result).toEqual({
+      accepted: 1,
+      rejected: [{ clientEventId: 'bad', reason: 'validation', message: expect.any(String) }],
+    });
+    expect(SessionRepository.findById).not.toHaveBeenCalled();
+  });
+
+  test('un id de sesión mal formado da 404 sin encolar nada', async () => {
+    await expect(EventService.accept('nope', { events: [paste()] }, { now })).rejects.toMatchObject({ statusCode: 404 });
+    expect(EventService.buffer.size).toBe(0);
+  });
+
+  test('un test run de una sesión inexistente falla la petición; el resto se descarta al escribir', async () => {
+    SessionRepository.findById.mockResolvedValue(null);
+    await expect(EventService.accept(sessionId, { events: [testRun()] }, { now })).rejects.toMatchObject({
+      statusCode: 404,
+    });
+
+    await EventService.accept(sessionId, { events: [paste()] }, { now });
+    await EventService.buffer.flush();
+    expect(created()).toEqual([]);
+    expect(EventService.buffer.size).toBe(0);
+  });
+
+  test('lo que llegó antes de terminar la sesión se guarda aunque se escriba después', async () => {
+    await EventService.accept(sessionId, { sentAt, events: [paste({ clientAt: '2026-11-26T10:29:50.000Z' })] }, { now });
+    SessionRepository.findById.mockResolvedValue({
+      ...session,
+      id: sessionId,
+      finishedAt: new Date('2026-11-26T10:30:01.000Z'),
+    });
+
+    await EventService.buffer.flush();
+
+    expect(created()).toHaveLength(1);
+    expect(created()[0].at).toEqual(new Date('2026-11-26T10:29:50.000Z'));
+  });
+});
+
 describe('recordBatch — consentimiento de uso de datos', () => {
   test('con el consentimiento pendiente no se acepta nada', async () => {
     SessionRepository.findById.mockResolvedValue({ ...session, dataUsage: consent('pending') });
 
     await expect(record([paste(), testRun()])).rejects.toMatchObject({ statusCode: 403 });
-    expect(EventRepository.create).not.toHaveBeenCalled();
+    expect(created()).toEqual([]);
   });
 
   test('si el estudiante rechazó, solo se guarda lo que la actividad necesita', async () => {
@@ -255,7 +366,7 @@ describe('recordBatch — consentimiento de uso de datos', () => {
       { clientEventId: 'leave', status: 'skipped', reason: 'consent_declined' },
       expect.objectContaining({ clientEventId: 'r', status: 'stored' }),
     ]);
-    expect(EventRepository.create).toHaveBeenCalledTimes(1);
+    expect(created()).toHaveLength(1);
   });
 
   test('si aceptó o no hace falta consentimiento, se guarda todo', async () => {
@@ -312,7 +423,7 @@ describe('recordBatch — límites', () => {
     const { results } = await record([testRun()]);
 
     expect(results[0]).toMatchObject({ status: 'rejected', reason: 'not_applicable' });
-    expect(EventRepository.create).not.toHaveBeenCalled();
+    expect(created()).toEqual([]);
   });
 
   test('no carga la actividad si ningún evento la necesita', async () => {
@@ -369,8 +480,8 @@ describe('lecturas para el instructor', () => {
   });
 
   test('findOne devuelve el contenido de un evento de esa sesión y replicación, o 404', async () => {
-    EventRepository.findOneWithContent.mockResolvedValue({ toJSON: () => ({ id: 'e1', content: 'pasted text' }) });
-    await expect(EventService.findOne('rep1', 's1', 'e1')).resolves.toEqual({ id: 'e1', content: 'pasted text' });
+    EventRepository.findOneWithContent.mockResolvedValue({ toJSON: () => ({ id: 'e1', content: 'function f() {}' }) });
+    await expect(EventService.findOne('rep1', 's1', 'e1')).resolves.toEqual({ id: 'e1', content: 'function f() {}' });
     expect(EventRepository.findOneWithContent).toHaveBeenCalledWith('e1', 's1', 'rep1');
 
     EventRepository.findOneWithContent.mockResolvedValue(null);
@@ -379,7 +490,7 @@ describe('lecturas para el instructor', () => {
 });
 
 describe('getReplicationCSV — una fila por evento', () => {
-  test('cabecera, stage, texto del portapapeles y sesiones excluidas', async () => {
+  test('cabecera, stage, metadatos del portapapeles sin texto y sesiones excluidas', async () => {
     ReplicationRepository.findById.mockResolvedValue({ experiment: { stages: [{ id: 'st1' }, { id: 'st2' }] } });
     SessionRepository.findByReplicationWithUser.mockResolvedValue([
       { id: 's1', run: 'run1', stageId: 'st2', user: { email: 'ana@example.com' } },
@@ -396,17 +507,13 @@ describe('getReplicationCSV — una fila por evento', () => {
         at: new Date('2026-11-26T10:00:05.000Z'),
         createdAt: new Date('2026-11-26T10:00:07.000Z'),
         clientAt: new Date('2026-11-26T11:00:05.000Z'),
-        hasContent: true,
-        contentTruncated: false,
-        content: 'const a = "x";\nreturn a, 1;',
+        hasContent: false,
         payload: {
           method: 'keyboard',
           origin: 'internal',
           match: { clientEventId: 'copy-1', source: 'chat_input' },
           length: 27,
           lines: 2,
-          hash: 'abc123',
-          preview: 'const a',
         },
       },
       {
@@ -442,18 +549,19 @@ describe('getReplicationCSV — una fila por evento', () => {
     const csv = await EventService.getReplicationCSV('rep1');
     const [header] = csv.split('\n');
 
-    expect(EventRepository.findByReplication).toHaveBeenCalledWith('rep1', { withContent: true });
+    // Ni texto del portapapeles (no existe) ni código de test runs: no se carga contenido.
+    expect(EventRepository.findByReplication).toHaveBeenCalledWith('rep1');
     expect(header).toBe(EVENTS_CSV_HEADER.join(','));
     expect(header).toBe(
-      'Session ID,Run ID,Stage,User,Event ID,Event Number,Timestamp,Received At,Client Timestamp,Type,Source,View,Actor,Method,Origin,Matched Event ID,Matched Source,Length,Lines,Truncated,Hash,Away Ms,Reason,Status,Passed,Failed,Total,Duration Ms,Reported To LEIA At,Text,Payload JSON'
+      'Session ID,Run ID,Stage,User,Event ID,Event Number,Timestamp,Received At,Client Timestamp,Type,Source,View,Actor,Method,Origin,Matched Event ID,Matched Source,Length,Lines,Away Ms,Reason,Status,Passed,Failed,Total,Duration Ms,Reported To LEIA At,Payload JSON'
     );
     expect(csv).toContain(
-      's1,run1,2/2,ana@example.com,e1,1,2026-11-26T10:00:05.000Z,2026-11-26T10:00:07.000Z,2026-11-26T11:00:05.000Z,clipboard_paste,code_editor,chat,student,keyboard,internal,copy-1,chat_input,27,2,FALSE,abc123,,,,,,,,,"const a = ""x"";\nreturn a, 1;",'
+      's1,run1,2/2,ana@example.com,e1,1,2026-11-26T10:00:05.000Z,2026-11-26T10:00:07.000Z,2026-11-26T11:00:05.000Z,clipboard_paste,code_editor,chat,student,keyboard,internal,copy-1,chat_input,27,2,,,,,,,,,'
     );
     expect(csv).toContain('s1,run1,2/2,ana@example.com,e2,2,2026-11-26T10:01:00.000Z,');
-    expect(csv).toContain(',page_return,page,,student,,,,,,,,,42000,hidden,,,,,,,,');
+    expect(csv).toContain(',page_return,page,,student,,,,,,,42000,hidden,,,,,,,');
     // El código de un test run no va en este fichero.
-    expect(csv).toContain(',test_run,code_editor,,leia,,,,,,,FALSE,,,,failed,1,1,2,12,,,');
+    expect(csv).toContain(',test_run,code_editor,,leia,,,,,,,,,failed,1,1,2,12,,');
     expect(csv).not.toContain('function hidden');
     expect(csv).not.toContain('e4');
     expect(csv).not.toContain('e5');
