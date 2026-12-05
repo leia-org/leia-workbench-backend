@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, test, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
 import express from 'express';
 import mongoose from 'mongoose';
 import Replication from '../../src/models/Replication.js';
@@ -15,14 +16,23 @@ import { connectMongo, closeMongo, listen } from './support.js';
 let http, peers, replication, other;
 const runnerMessages = [];
 const leiaConfigId = new mongoose.Types.ObjectId();
-const experiment = (widgets) => ({ id: new mongoose.Types.ObjectId().toString(), leias: [{
-  id: leiaConfigId, sessionCount: 0, configuration: { mode: 'standard' },
-  runnerConfiguration: { provider: 'openai-responses', modelName: 'fixture-model' },
-  leia: { id: new mongoose.Types.ObjectId().toString(), metadata: { name: 'Code tutor' }, spec: {
-    problem: { spec: { solution: 'Private solution', widgets } },
-    behaviour: { spec: { description: 'Private instructions' } },
-  } },
-}] });
+const experiment = (widgets) => {
+  const stageId = randomUUID();
+  return {
+    id: new mongoose.Types.ObjectId().toString(),
+    stages: [{ id: stageId, orchestration: { mode: 'single' } }],
+    leias: [{
+      id: leiaConfigId, stageId, sessionCount: 0, configuration: { mode: 'standard' },
+      runnerConfiguration: {
+        provider: 'openai', modelName: 'fixture-model', apiKeyId: 'fixture-key', apiKeyRequesterId: 'fixture-owner',
+      },
+      leia: { id: new mongoose.Types.ObjectId().toString(), metadata: { name: 'Code tutor' }, spec: {
+        problem: { spec: { solution: 'Private solution', widgets } },
+        behaviour: { spec: { description: 'Private instructions' } },
+      } },
+    }],
+  };
+};
 const codeEditor = [{ widgetType: 'codeEditor', slot: 'right', params: { fnName: 'twoSum', language: 'javascript', tests: [] } }];
 const request = (path, method = 'GET', body) => fetch(`${http.url}/api/v1${path}`, {
   method, headers: { 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}),
@@ -38,7 +48,11 @@ const report = (overrides = {}) => ({
   durationMs: 12,
   ...overrides,
 });
-const join = async (email, code) => (await (await request('/interactions', 'POST', { email, code })).json()).sessionId;
+const join = async (email, code) => {
+  const response = await request('/interactions', 'POST', { email, code });
+  expect(response.ok).toBe(true);
+  return (await response.json()).sessionId;
+};
 
 beforeAll(async () => {
   vi.stubEnv('JWT_SECRET', 'integration-signing-secret'); vi.stubEnv('JWT_ISSUER', ''); vi.stubEnv('JWT_AUDIENCE', '');
