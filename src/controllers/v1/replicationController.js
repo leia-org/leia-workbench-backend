@@ -3,6 +3,7 @@ import ReplicationService from '../../services/v1/ReplicationService.js';
 import SessionService from '../../services/v1/SessionService.js';
 import TestRunService from '../../services/v1/TestRunService.js';
 import { isTestRunsPreviewEnabled } from '../../config/testRuns.js';
+import mongoose from 'mongoose';
 import {
   createReplicationValidator,
   updateReplicationNameValidator,
@@ -56,15 +57,48 @@ export const updateDataUsage = async (req, res, next) => {
 
 export const getAllReplicationsByQuery = async (req, res, next) => {
   try {
-    const lastReplicationId = req.query.lastReplicationId;
-    const text = req.query.text;
+    const {
+      lastReplicationId,
+      text,
+      orderBy,
+      lastValue,
+      active,
+      repeatable,
+      timed,
+    } = req.query;
+    const [sortBy, direction] = typeof orderBy === 'string' ? orderBy.split(',') : ['updated', 'desc'];
+    const allowedSortFields = ['name', 'updated', 'created', 'code', 'status'];
+    const isBooleanFilter = (value) => value === undefined || ['true', 'false'].includes(value);
+    if (
+      (lastReplicationId !== undefined && !mongoose.isValidObjectId(lastReplicationId)) ||
+      (text !== undefined && typeof text !== 'string') ||
+      (orderBy !== undefined && typeof orderBy !== 'string') ||
+      !allowedSortFields.includes(sortBy) ||
+      !['asc', 'desc'].includes(direction) ||
+      !isBooleanFilter(active) ||
+      !isBooleanFilter(repeatable) ||
+      !isBooleanFilter(timed) ||
+      (lastReplicationId !== undefined && lastValue === undefined)
+    ) {
+      throw Object.assign(new Error('Invalid replication filter'), { statusCode: 400 });
+    }
+
+    const options = {
+      lastReplicationId,
+      text,
+      orderBy: `${sortBy},${direction}`,
+      lastValue,
+      active: active === undefined ? undefined : active === 'true',
+      repeatable: repeatable === undefined ? undefined : repeatable === 'true',
+      timed: timed === undefined ? undefined : timed === 'true',
+    };
     if (req.auth.payload.role === 'admin') {
-      const replications = await ReplicationService.findAll(lastReplicationId, text);
+      const replications = await ReplicationService.findAll(options);
       res.json(replications);
     }
     else {
-    const replications = await ReplicationService.findAllByUser(req.auth?.payload?.id, lastReplicationId, text);
-    res.json(replications);
+      const replications = await ReplicationService.findAllByUser(req.auth?.payload?.id, options);
+      res.json(replications);
     }
   } catch (err) {
     next(err);

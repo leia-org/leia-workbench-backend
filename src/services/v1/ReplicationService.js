@@ -70,11 +70,11 @@ class ReplicationService {
   }
   // READ METHODS
 
-  async findAll(lastReplicationId, text) {
-    return await ReplicationRepository.findAll(lastReplicationId, text);
+  async findAll(options) {
+    return await ReplicationRepository.findAll(options);
   }
-  async findAllByUser(userId, lastReplicationId, text) {
-    return await ReplicationRepository.findAllByUser(userId, lastReplicationId, text);
+  async findAllByUser(userId, options) {
+    return await ReplicationRepository.findAllByUser(userId, options);
   }
   async findById(id) {
     return await ReplicationRepository.findById(id);
