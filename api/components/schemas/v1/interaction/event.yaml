@@ -5,7 +5,10 @@ description: >
   of the student; the server derives part of `payload` and places the event on
   its own clock (`at`). `content` (the code under test of a test run) is only
   returned by the single-event endpoint. Clipboard events never keep the text
-  that was copied, cut or pasted: only metadata about it.
+  that was copied, cut or pasted: only metadata about it. Clipboard and page
+  events are only kept for students who were asked for data usage consent and
+  accepted it, and they expire (`expiresAt`, 365 days by default); test runs
+  are kept like messages.
 properties:
   id:
     type: string
@@ -64,6 +67,10 @@ properties:
     type: string
     format: date-time
     description: When the LEIA was told about the event (student-triggered test runs).
+  expiresAt:
+    type: string
+    format: date-time
+    description: When the event is deleted (clipboard and page events only; EVENTS_RETENTION_DAYS, 365 by default).
   createdAt:
     type: string
     format: date-time

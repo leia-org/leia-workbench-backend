@@ -19,7 +19,7 @@ properties:
       properties:
         clientEventId:
           type: string
-          maxLength: 100
+          pattern: '^[A-Za-z0-9_.:-]{1,100}$'
           description: Client-generated id; a repeated id is not stored twice.
         type:
           type: string

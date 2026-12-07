@@ -371,7 +371,7 @@ export const getSessionEvents = async (req, res, next) => {
   }
 };
 
-// One event with its content: the code of a test run, the text of a paste.
+// One event with its content: the code of a test run (no other event has any).
 export const getSessionEvent = async (req, res, next) => {
   try {
     const { id, sessionId, eventId } = req.params;
@@ -381,8 +381,13 @@ export const getSessionEvent = async (req, res, next) => {
   }
 };
 
+// The events export identifies students by email, so it is not part of what a
+// share link delegates: only the owner of the replication or an admin.
 export const downloadReplicationEventsCSV = async (req, res, next) => {
   try {
+    if (!req.canManageReplication) {
+      return res.status(403).json({ error: 'Only the replication owner or an administrator can download the events' });
+    }
     const replication = req.replication;
     const csv = await EventService.getReplicationCSV(req.params.id);
     const filename = `${replication.name.replace(/\s+/g, '_')}_events.csv`;

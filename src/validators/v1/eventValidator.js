@@ -1,5 +1,6 @@
 import Joi from 'joi';
 import {
+  CLIENT_ID_PATTERN,
   EVENT_ACTORS,
   EVENT_SOURCES,
   EVENT_VIEWS,
@@ -19,7 +20,7 @@ export const eventBatchValidator = Joi.object({
 });
 
 const envelopeValidator = Joi.object({
-  clientEventId: Joi.string().min(1).max(100).required(),
+  clientEventId: Joi.string().pattern(CLIENT_ID_PATTERN).required(),
   type: Joi.string().max(50).required(),
   source: Joi.string().valid(...EVENT_SOURCES).default('other'),
   actor: Joi.string().valid(...EVENT_ACTORS).default('student'),
@@ -31,13 +32,21 @@ const envelopeValidator = Joi.object({
   contentTruncated: Joi.boolean().default(false),
 });
 
+// The id of a rejected event is echoed back only when it is a valid id.
 const rejected = (raw, reason, message) => ({
-  clientEventId: typeof raw?.clientEventId === 'string' ? raw.clientEventId.slice(0, 100) : null,
+  clientEventId:
+    typeof raw?.clientEventId === 'string' && CLIENT_ID_PATTERN.test(raw.clientEventId) ? raw.clientEventId : null,
   rejected: { reason, ...(message ? { message } : {}) },
 });
 
-// Joi messages name the field and the rule, not the offending value.
-const firstMessage = (error) => error.details?.[0]?.message || error.message;
+// The field and the rule that failed, never the offending value: some Joi
+// messages (a pattern, for one) quote it, and it could be anything.
+const firstMessage = (error) => {
+  const detail = error.details?.[0];
+  if (!detail) return 'invalid event';
+  const field = detail.path?.length ? detail.path.join('.') : 'event';
+  return `"${field}" failed ${detail.type}`;
+};
 
 /**
  * Validates one event of a batch against the envelope and its type.

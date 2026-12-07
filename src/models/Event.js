@@ -53,6 +53,9 @@ const eventSchema = new Schema(
     at: { type: Date, required: true },
     // Set once the LEIA has been told about the event (test runs today).
     reportedToLeiaAt: { type: Date, default: undefined },
+    // When MongoDB deletes the event. Observational events (clipboard, page
+    // presence) only; test runs are kept like messages.
+    expiresAt: { type: Date, default: undefined },
   },
   {
     // createdAt = when the server received it.
@@ -72,5 +75,8 @@ eventSchema.index({ session: 1, at: 1 });
 eventSchema.index({ session: 1, type: 1, createdAt: 1 });
 eventSchema.index({ replication: 1, session: 1, type: 1 });
 eventSchema.index({ session: 1, clientEventId: 1 }, { unique: true });
+// MongoDB deletes an event once `expiresAt` has passed (TTL). Only
+// observational events get one; see config/events.js.
+eventSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 export default model('Event', eventSchema);

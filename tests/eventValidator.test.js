@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from 'vitest';
 import { eventBatchValidator, validateEvent } from '../src/validators/v1/eventValidator.js';
 import {
+  CLIPBOARD_TYPES,
   EVENT_TYPES,
   MAX_BATCH_EVENTS,
   deriveOutcome,
@@ -114,7 +115,7 @@ describe('validateEvent — por tipo', () => {
           length: 1,
           method: 'drop',
           origin: 'internal',
-          match: { clientEventId: 'copy-9', sessionId: 's0', source: 'notes', kind: 'trimmed', ageMs: 1200 },
+          match: { clientEventId: 'copy-9', sessionId: '64b7f0c2a1b2c3d4e5f60718', source: 'notes', kind: 'trimmed', ageMs: 1200 },
         },
       })
     );
@@ -123,6 +124,29 @@ describe('validateEvent — por tipo', () => {
 
     expect(validateEvent(base({ type: 'clipboard_paste' })).event.payload.origin).toBe('unknown');
     expect(validateEvent(base({ type: 'clipboard_copy', payload: { length: 0, method: 'drop' } })).event.payload.method).toBe('drop');
+  });
+
+  test('ningún campo libre puede llevar texto: ids, tipos de portapapeles y copia de origen', () => {
+    // Los ids solo admiten el formato que genera el navegador.
+    for (const clientEventId of ['3f2b6a1e-9c1d-4e2f-8a7b-0c9d8e7f6a5b', 'mkx9q2-a1b2c3d4e5', 'legacy-64b7f0c2a1b2c3d4e5f60718']) {
+      expect(validateEvent(base({ clientEventId })).event.clientEventId).toBe(clientEventId);
+    }
+    const smuggled = validateEvent(base({ clientEventId: 'my password is hunter2' }));
+    expect(smuggled.rejected.reason).toBe('validation');
+    expect(JSON.stringify(smuggled)).not.toContain('hunter2');
+
+    // Los tipos de portapapeles se reducen a una lista cerrada.
+    const { event } = validateEvent(
+      base({ payload: { length: 3, clipboardTypes: ['text/plain', 'TEXT/HTML', 'secret words here', 'application/x-custom', 'Files'] } })
+    );
+    expect(event.payload.clipboardTypes).toEqual(['text/plain', 'text/html', 'other', 'Files']);
+    expect(CLIPBOARD_TYPES).toContain('vscode-editor-data');
+
+    // La copia de origen: id con el mismo formato y sesión como ObjectId.
+    const paste = (match) => validateEvent(base({ type: 'clipboard_paste', payload: { length: 1, origin: 'internal', match } }));
+    expect(paste({ clientEventId: 'copy-1', sessionId: 'free text' }).rejected.reason).toBe('validation');
+    expect(paste({ clientEventId: 'free text here' }).rejected.reason).toBe('validation');
+    expect(paste({ clientEventId: 'copy-1', sessionId: '64b7f0c2a1b2c3d4e5f60718' }).event.payload.match.sessionId).toBe('64b7f0c2a1b2c3d4e5f60718');
   });
 
   test('test run: exige código y resultados o error, y calcula el resultado', () => {

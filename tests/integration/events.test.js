@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test, vi } from 'vitest';
 import express from 'express';
 import mongoose from 'mongoose';
+import jwt from 'jsonwebtoken';
 import Replication from '../../src/models/Replication.js';
 import ActivityRun from '../../src/models/ActivityRun.js';
 import Session from '../../src/models/Session.js';
@@ -29,8 +30,16 @@ const experiment = () => ({ id: new mongoose.Types.ObjectId().toString(), stages
     behaviour: { spec: { description: 'Private instructions' } },
   } },
 }] });
-const request = (path, method = 'GET', body) => fetch(`${http.url}/api/v1${path}`, {
-  method, headers: { 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}),
+const request = (path, method = 'GET', body, headers = {}) => fetch(`${http.url}/api/v1${path}`, {
+  method, headers: { 'Content-Type': 'application/json', ...headers }, ...(body ? { body: JSON.stringify(body) } : {}),
+});
+// The owner of `replication`, and an administrator: the only ones who may download the events CSV.
+const ownerId = new mongoose.Types.ObjectId().toString();
+const asOwner = { Authorization: `Bearer ${jwt.sign({ id: ownerId, role: 'advanced' }, 'integration-signing-secret')}` };
+const asAdmin = { Authorization: `Bearer ${jwt.sign({ id: new mongoose.Types.ObjectId().toString(), role: 'admin' }, 'integration-signing-secret')}` };
+const usage = (consentStatus) => ({
+  config: { dataUsageConsentRequired: true, dataUsageConsentMessage: 'Choose.', conversationAutomatedRemoval: true },
+  consentStatus, decidedAt: null, automatedRemovalApplied: false,
 });
 const id = () => new mongoose.Types.ObjectId().toString();
 const pastedText = 'function twoSum(nums, target) {\r\n  return "a, b";\r\n}';
@@ -60,7 +69,8 @@ const flush = () => EventService.buffer.flush();
 const stagedSession = async (replicationId, overrides = {}) => {
   // Only one open run per user and replication is allowed, so each gets its own user.
   const run = await ActivityRun.create({ replication: replicationId, user: new mongoose.Types.ObjectId() });
-  return Session.create({ replication: replicationId, leia: leiaConfigId, run: run.id, stageId: 'stage-two', stageIndex: 1, ...overrides });
+  // Clipboard and page events are only kept for a student who accepted the data usage consent.
+  return Session.create({ replication: replicationId, leia: leiaConfigId, run: run.id, stageId: 'stage-two', stageIndex: 1, dataUsage: usage('accepted'), ...overrides });
 };
 
 beforeAll(async () => {
@@ -79,7 +89,7 @@ beforeAll(async () => {
   app.use('/api/v1/replications', replicationRoutes); app.use('/api/v1/interactions', interactionRoutes);
   app.use('/api/v1/spectator', spectatorRoutes); app.use(errorHandler);
   http = await listen(app);
-  replication = await Replication.create({ name: 'Events integration', code: 'REVT01', isActive: true, isShared: true, shareToken: 'share-events', experiment: experiment() });
+  replication = await Replication.create({ user: ownerId, name: 'Events integration', code: 'REVT01', isActive: true, isShared: true, shareToken: 'share-events', experiment: experiment() });
   other = await Replication.create({ name: 'Other events integration', code: 'REVT02', isActive: true, isShared: true, shareToken: 'share-other', experiment: experiment() });
   consentReplication = await Replication.create({
     name: 'Consent events integration', code: 'REVT03', isActive: true, isShared: true, shareToken: 'share-consent', experiment: experiment(),
@@ -171,10 +181,6 @@ test('consent decides what is recorded, and removal deletes it with the conversa
   await Replication.updateOne({ _id: consentReplication.id }, { $set: { dataUsageConfig: {
     dataUsageConsentRequired: true, dataUsageConsentMessage: 'Choose.', conversationAutomatedRemoval: true,
   } } });
-  const usage = (consentStatus) => ({
-    config: { dataUsageConsentRequired: true, dataUsageConsentMessage: 'Choose.', conversationAutomatedRemoval: true },
-    consentStatus, decidedAt: null, automatedRemovalApplied: false,
-  });
   // Sessions of the LEIA's own stage, with the runner already open, as the staged model leaves them.
   const consentSession = (consentStatus) => stagedSession(consentReplication.id, { stageId: 'stage-one', stageIndex: 0, isRunnerInitialized: true, dataUsage: usage(consentStatus) });
   const pending = await consentSession('pending');
@@ -195,7 +201,7 @@ test('consent decides what is recorded, and removal deletes it with the conversa
   expect(await Event.countDocuments({ session: accepted.id })).toBe(2);
 
   // Exports leave out the session that declined, like the conversations export.
-  const eventsCsv = await (await request(`/replications/${consentReplication.id}/events/csv?token=share-consent`)).text();
+  const eventsCsv = await (await request(`/replications/${consentReplication.id}/events/csv`, 'GET', undefined, asAdmin)).text();
   const testRunsCsv = await (await request(`/replications/${consentReplication.id}/test-runs/csv?token=share-consent`)).text();
   for (const csv of [eventsCsv, testRunsCsv]) {
     expect(csv).toContain(accepted.id);
@@ -214,6 +220,26 @@ test('consent decides what is recorded, and removal deletes it with the conversa
   expect(await Event.countDocuments({ session: declined })).toBe(0);
   expect(await Message.countDocuments({ session: declined })).toBe(0);
   expect(await Event.countDocuments({ session: accepted.id })).toBe(2);
+});
+
+test('without a consent question nothing is observed, and what is observed expires', async () => {
+  const unasked = await stagedSession(replication.id, { dataUsage: undefined });
+  await send(unasked.id, [paste(), pageLeave(), testRun()]);
+  await flush();
+  expect(await Event.find({ session: unasked.id }).distinct('type')).toEqual(['test_run']);
+
+  const asked = await stagedSession(replication.id);
+  await send(asked.id, [paste(), testRun()]);
+  await flush();
+  const [pasted, run] = await Promise.all([
+    Event.findOne({ session: asked.id, type: 'clipboard_paste' }),
+    Event.findOne({ session: asked.id, type: 'test_run' }),
+  ]);
+  expect(pasted.expiresAt.getTime() - pasted.at.getTime()).toBe(365 * 24 * 60 * 60 * 1000);
+  expect(run.expiresAt).toBeUndefined();
+  // MongoDB deletes them through a TTL index.
+  const ttl = (await Event.collection.indexes()).find((index) => index.key?.expiresAt === 1);
+  expect(ttl).toMatchObject({ expireAfterSeconds: 0 });
 });
 
 test('a finished session only takes the tail of the queue; test sessions are not observed', async () => {
@@ -327,7 +353,12 @@ test('instructors get counts in lists, a session timeline without content, code 
   expect((await request(`/replications/${replication.id}/sessions/${session.id}/events?token=share-other`)).status).toBe(403);
   expect((await request(`/replications/${replication.id}/sessions/${session.id}/events`)).status).toBe(403);
 
-  const csvResponse = await request(`/replications/${replication.id}/events/csv?token=share-events`);
+  // The events CSV names students by email: not for a share link, nor for another account holding it.
+  expect((await request(`/replications/${replication.id}/events/csv?token=share-events`)).status).toBe(403);
+  const outsider = { Authorization: `Bearer ${jwt.sign({ id: new mongoose.Types.ObjectId().toString(), role: 'advanced' }, 'integration-signing-secret')}` };
+  expect((await request(`/replications/${replication.id}/events/csv?token=share-events`, 'GET', undefined, outsider)).status).toBe(403);
+  const csvResponse = await request(`/replications/${replication.id}/events/csv`, 'GET', undefined, asOwner);
+  expect(csvResponse.status).toBe(200);
   expect(csvResponse.headers.get('content-disposition')).toContain('Events_integration_events.csv');
   const csv = await csvResponse.text();
   expect(csv.split('\n')[0]).toBe(

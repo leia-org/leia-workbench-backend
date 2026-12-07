@@ -10,6 +10,7 @@ import { csvRow } from '../../utils/csv.js';
 import { toTestRun } from '../../utils/testRunView.js';
 import logger from '../../utils/logger.js';
 import { createEventBuffer } from './EventBuffer.js';
+import { eventExpiry } from '../../config/events.js';
 
 // The tail of the client queue may arrive just after the session finished
 // (the last batch races with the finish request). Such events are kept only
@@ -63,14 +64,16 @@ export function toSummary(event) {
   return data;
 }
 
-// Students who declined data usage are not observed: only what the activity
-// itself needs is kept for them.
-function hasDeclinedConsent(session) {
-  return (
-    !session.isTest &&
-    session.dataUsage?.config?.dataUsageConsentRequired === true &&
-    session.dataUsage?.consentStatus === 'declined'
-  );
+// Observational events (clipboard, page presence) are only kept for a student
+// who was asked for data usage consent and accepted it; the consent dialog
+// tells them what is recorded. Functional ones (test runs) are kept like
+// messages. Returns null when the session may be observed, else why not.
+export function observationBlocker(session) {
+  if (session.isTest) return 'test_session';
+  if (session.dataUsage?.config?.dataUsageConsentRequired !== true) return 'consent_not_requested';
+  const status = session.dataUsage?.consentStatus;
+  if (status === 'accepted') return null;
+  return status === 'declined' ? 'consent_declined' : 'consent_not_requested';
 }
 
 // Places a client timestamp on the server clock. The client says when the
@@ -219,7 +222,7 @@ class EventService {
       return leia;
     };
 
-    const declined = hasDeclinedConsent(session);
+    const notObserved = observationBlocker(session);
     const finishedAt = session.finishedAt ? new Date(session.finishedAt).getTime() : null;
     const seenInBatch = new Set();
     const results = new Array(items.length);
@@ -246,8 +249,8 @@ class EventService {
       }
       seenInBatch.add(clientEventId);
 
-      if (definition.consent === 'observational' && (declined || session.isTest)) {
-        results[index] = { clientEventId, status: 'skipped', reason: declined ? 'consent_declined' : 'test_session' };
+      if (definition.consent === 'observational' && notObserved) {
+        results[index] = { clientEventId, status: 'skipped', reason: notObserved };
         continue;
       }
 
@@ -298,6 +301,7 @@ class EventService {
           clientAt: event.clientAt,
           seq: event.seq,
           at,
+          ...(definition.consent === 'observational' ? { expiresAt: eventExpiry(at) } : {}),
         },
       });
     }

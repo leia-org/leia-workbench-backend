@@ -24,7 +24,7 @@ get:
         $ref: '../../../components/schemas/mongoId.yaml'
   responses:
     '200':
-      description: The event, including the code under test or the clipboard text
+      description: The event, including the code under test when it is a test run (no other event has content)
       content:
         application/json:
           schema:

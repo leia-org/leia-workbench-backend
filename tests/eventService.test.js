@@ -29,19 +29,20 @@ import EventRepository from '../src/repositories/v1/EventRepository.js';
 import SessionRepository from '../src/repositories/v1/SessionRepository.js';
 import ReplicationRepository from '../src/repositories/v1/ReplicationRepository.js';
 import { emitToReplication } from '../src/socket/index.js';
-import EventService, { EVENTS_CSV_HEADER, toSummary } from '../src/services/v1/EventService.js';
+import EventService, { EVENTS_CSV_HEADER, observationBlocker, toSummary } from '../src/services/v1/EventService.js';
 import { MAX_CONTENT_LENGTH, MAX_EVENTS_PER_SESSION } from '../src/utils/eventTypes.js';
 
 const codeEditorLeia = { leia: { spec: { problem: { spec: { widgets: [{ widgetType: 'codeEditor' }] } } } } };
 
 const startedAt = new Date('2026-11-26T10:00:00.000Z');
 const now = new Date('2026-11-26T10:30:00.000Z');
-const session = { id: 's1', replication: 'rep1', leia: 'leia1', isTest: false, startedAt };
-
 const consent = (consentStatus) => ({
   config: { dataUsageConsentRequired: true, conversationAutomatedRemoval: true },
   consentStatus,
 });
+
+// Clipboard and page events are only kept for a student who accepted.
+const session = { id: 's1', replication: 'rep1', leia: 'leia1', isTest: false, startedAt, dataUsage: consent('accepted') };
 
 let nextId;
 const paste = (overrides = {}) => ({
@@ -369,12 +370,40 @@ describe('recordBatch — consentimiento de uso de datos', () => {
     expect(created()).toHaveLength(1);
   });
 
-  test('si aceptó o no hace falta consentimiento, se guarda todo', async () => {
+  test('si aceptó se guarda todo, y caduca solo lo observacional', async () => {
     SessionRepository.findById.mockResolvedValue({ ...session, dataUsage: consent('accepted') });
-    expect((await record([paste()])).results[0].status).toBe('stored');
+    const { results } = await record([paste({ clientEventId: 'p' }), testRun({ clientEventId: 'r' })]);
 
+    expect(results.map((result) => result.status)).toEqual(['stored', 'stored']);
+    const [pasted, run] = created();
+    // 365 días después de que ocurriera (EVENTS_RETENTION_DAYS por defecto).
+    expect(pasted.expiresAt).toEqual(new Date(pasted.at.getTime() + 365 * 24 * 60 * 60 * 1000));
+    expect(run).not.toHaveProperty('expiresAt');
+  });
+
+  test('si la actividad no pide consentimiento, no se observa: solo test runs', async () => {
     SessionRepository.findById.mockResolvedValue({ ...session, dataUsage: undefined });
-    expect((await record([paste()])).results[0].status).toBe('stored');
+
+    const { results } = await record([
+      paste({ clientEventId: 'p' }),
+      { clientEventId: 'leave', type: 'page_leave', source: 'page', clientAt: now, payload: { reason: 'hidden' } },
+      testRun({ clientEventId: 'r' }),
+    ]);
+
+    expect(results).toEqual([
+      { clientEventId: 'p', status: 'skipped', reason: 'consent_not_requested' },
+      { clientEventId: 'leave', status: 'skipped', reason: 'consent_not_requested' },
+      expect.objectContaining({ clientEventId: 'r', status: 'stored' }),
+    ]);
+    expect(created().map((doc) => doc.type)).toEqual(['test_run']);
+  });
+
+  test('observationBlocker dice por qué no se observa una sesión', () => {
+    expect(observationBlocker({ dataUsage: consent('accepted') })).toBeNull();
+    expect(observationBlocker({ dataUsage: consent('declined') })).toBe('consent_declined');
+    expect(observationBlocker({ dataUsage: consent('not_required') })).toBe('consent_not_requested');
+    expect(observationBlocker({})).toBe('consent_not_requested');
+    expect(observationBlocker({ isTest: true, dataUsage: consent('accepted') })).toBe('test_session');
   });
 
   test('en una sesión de prueba no se observa al usuario ni se avisa al dashboard', async () => {
