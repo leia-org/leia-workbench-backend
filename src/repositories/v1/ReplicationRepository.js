@@ -5,33 +5,67 @@ import { regexQuery } from '../../utils/search.js';
 class ReplicationRepository {
   // READ METHODS
 
-  async findAll(lastReplicationId, text) {
-    const query = {};
-    if (lastReplicationId) {
-      query._id = { $gt: new mongoose.Types.ObjectId(`${lastReplicationId}`) };
-    }
-    if (text) {
-      Object.assign(query, regexQuery(text, 'name'));
-    }
-    const limit = 10;
-    const results = await Replication.find(query).sort({ _id: 1 }).limit(limit + 1);
-    const replications = results.slice(0, limit);
-    const nextCursor = replications.length === limit ? replications[replications.length - 1].id : null;
-    return { replications, nextCursor };
+  async findAll({ lastReplicationId, text, orderBy, lastValue, active, repeatable, timed }) {
+    return this.findPage({}, { lastReplicationId, text, orderBy, lastValue, active, repeatable, timed });
   }
-  async findAllByUser(userId, lastReplicationId, text) {
-    const query = replicationOwnershipQuery(userId);
+
+  async findAllByUser(userId, options) {
+    return this.findPage(replicationOwnershipQuery(userId), options);
+  }
+
+  async findPage(baseQuery, { lastReplicationId, text, orderBy, lastValue, active, repeatable, timed }) {
+    const sortFields = {
+      name: { path: 'name', parse: (value) => value },
+      updated: { path: 'updatedAt', parse: (value) => new Date(value) },
+      created: { path: 'createdAt', parse: (value) => new Date(value) },
+      code: { path: 'code', parse: (value) => value },
+      status: { path: 'isActive', parse: (value) => value === 'true' || value === true },
+    };
+    const [sortBy, direction = 'desc'] = (orderBy || 'updated,desc').split(',');
+    const field = sortFields[sortBy];
+    if (!field || !['asc', 'desc'].includes(direction)) {
+      throw Object.assign(new Error('Invalid replication sort'), { statusCode: 400 });
+    }
+
+    const conditions = [baseQuery];
+    if (text?.trim()) {
+      const nameRegex = regexQuery(text, 'name').name;
+      const codeRegex = regexQuery(text, 'code').code;
+      const ownerRegex = regexQuery(text, 'experiment.user.email')['experiment.user.email'];
+      conditions.push({ $or: [{ name: nameRegex }, { code: codeRegex }, { 'experiment.user.email': ownerRegex }] });
+    }
+    if (active !== undefined) conditions.push({ isActive: active });
+    if (repeatable !== undefined) conditions.push({ isRepeatable: repeatable });
+    if (timed === true) conditions.push({ duration: { $gt: 0 } });
+    if (timed === false) conditions.push({ $or: [{ duration: null }, { duration: { $lte: 0 } }] });
+
+    const dir = direction === 'desc' ? -1 : 1;
+    const operator = dir === -1 ? '$lt' : '$gt';
+    const sort = { [field.path]: dir, _id: dir };
     if (lastReplicationId) {
-      query._id = { $gt: new mongoose.Types.ObjectId(`${lastReplicationId}`) };
+      const lastId = new mongoose.Types.ObjectId(lastReplicationId);
+      const last = field.parse(lastValue);
+      if (last instanceof Date && Number.isNaN(last.getTime())) {
+        throw Object.assign(new Error('Invalid replication cursor value'), { statusCode: 400 });
+      }
+      conditions.push({
+        $or: [
+          { [field.path]: { [operator]: last } },
+          { [field.path]: last, _id: { [operator]: lastId } },
+        ],
+      });
     }
-    if (text) {
-      Object.assign(query, regexQuery(text, 'name'));
-    }
-    const limit = 10
-    const results = await Replication.find(query).sort({ _id: 1 }).limit(limit+1);
+
+    const limit = 10;
+    const results = await Replication.find({ $and: conditions }).sort(sort).limit(limit + 1);
     const replications = results.slice(0, limit);
-    const nextCursor = replications.length === limit ? replications[replications.length - 1].id : null;
-    return {replications, nextCursor};
+    const hasMore = results.length > limit;
+    const lastReplication = replications.at(-1);
+    return {
+      replications,
+      nextCursor: hasMore ? lastReplication.id : null,
+      nextValue: hasMore ? lastReplication[field.path] : null,
+    };
   }
   async findById(id) {
     return await Replication.findById(id);
