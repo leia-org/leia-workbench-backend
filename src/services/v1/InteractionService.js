@@ -1100,6 +1100,8 @@ class InteractionService {
       tools: effectiveTools,
       toolResults,
       context: testRunNote?.context,
+      traceConversation: !session.dataUsage?.automatedRemovalApplied &&
+        [undefined, 'not_required', 'accepted'].includes(session.dataUsage?.consentStatus),
     });
 
     // Stamp the runs only when the runner confirms it used the context. A
