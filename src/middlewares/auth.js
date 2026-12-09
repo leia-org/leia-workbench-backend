@@ -197,6 +197,18 @@ export async function sessionAuthContext(req, res, next) {
     }
 }
 
+// Runs after authContext or sessionAuthContext. A share link lets its holder
+// manage the replication, but the routes behind this middleware stay with the
+// owner and administrators.
+export function requireReplicationManager(req, res, next) {
+  if (!req.canManageReplication) {
+    const error = new Error('Only the replication owner or an administrator can make this change');
+    error.statusCode = 403;
+    return next(error);
+  }
+  return next();
+}
+
 export function requireAdmin(req, res, next) {
   if (req.auth?.payload?.role !== 'admin') {
     const error = new Error('Unauthorized: Admin access required');

@@ -34,7 +34,7 @@ import {
   updateReplicationLanguage,
   replicationNameExists
 } from '../../controllers/v1/replicationController.js';
-import { authContext, requireAdvanced } from '../../middlewares/auth.js';
+import { authContext, requireAdvanced, requireReplicationManager } from '../../middlewares/auth.js';
 
 const router = express.Router();
 
@@ -42,13 +42,13 @@ const router = express.Router();
 router.post('/', requireAdvanced, createReplication);
 
 // PATCH
-router.patch('/:id/name', requireAdvanced, updateReplicationName);
+router.patch('/:id/name', requireAdvanced, authContext, requireReplicationManager, updateReplicationName);
 router.patch('/:id/regenerate-code', authContext, regenerateReplicationCode);
 router.patch('/:id/regenerate-share-token', requireAdvanced, regenerateReplicationShareToken);
 router.patch('/:id/toggle-active', authContext, toggleReplicationIsActive);
 router.patch('/:id/toggle-repeatable', authContext, toggleReplicationIsRepeatable);
 router.patch('/:id/toggle-shared', requireAdvanced, toggleReplicationIsShared);
-router.patch('/:id/language', authContext, updateReplicationLanguage);
+router.patch('/:id/language', authContext, requireReplicationManager, updateReplicationLanguage);
 router.patch('/:id/leia/:leiaId/toggle-ask-solution', authContext, toggleAskSolution);
 router.patch('/:id/leia/:leiaId/toggle-evaluate-solution', authContext, toggleEvaluateSolution);
 router.patch('/:id/leia/:leiaId/evaluation-mode', authContext, updateEvaluationMode);
@@ -56,11 +56,11 @@ router.patch('/:id/leia/:leiaId/toggle-show-solution', authContext, toggleShowSo
 router.patch('/:id/leia/:leiaId/previous-stage-view', authContext, updateLeiaPreviousStageView);
 router.patch('/:id/stages/:stageId/previous-conversation', authContext, updateStagePreviousConversation);
 router.patch('/:id/duration', authContext, updateReplicationDuration);
-router.patch('/:id/experiment', authContext, updateReplicationExperiment);
+router.patch('/:id/experiment', authContext, requireReplicationManager, updateReplicationExperiment);
 router.patch('/:id/form', authContext, updateReplicationForm);
 router.patch('/:id/data-usage', authContext, updateDataUsage);
 router.patch('/:id/leia/:leiaId/runner-configuration', authContext, updateReplicationLeiaRunnerConfiguration);
-router.patch('/:id/sessions/:sessionId/score', authContext, updateSessionScore);
+router.patch('/:id/sessions/:sessionId/score', authContext, requireReplicationManager, updateSessionScore);
 // GET
 router.get('/', requireAdvanced, getAllReplicationsByQuery);
 router.get('/:id/conversations', authContext, getReplicationConversations);
