@@ -186,7 +186,7 @@ test('instructors read summaries in lists, code on demand and a CSV; students an
 
 test('production keeps test-run routes and student capability disabled', async () => {
   vi.stubEnv('FRONTEND_URL', 'https://workbench.leia.ovh');
-  vi.stubEnv('INTERACTION_EVENTS_ENABLED', '');
+  vi.stubEnv('TEST_RUNS_ENABLED', '');
   try {
     const sessionId = await join('production-guard@example.com', 'RCODE1');
     const data = await (await request(`/interactions/${sessionId}`)).json();
@@ -198,9 +198,9 @@ test('production keeps test-run routes and student capability disabled', async (
   }
 });
 
-test('INTERACTION_EVENTS_ENABLED switches test runs on in production, and off anywhere', async () => {
+test('TEST_RUNS_ENABLED switches test runs on in production, and off anywhere', async () => {
   vi.stubEnv('FRONTEND_URL', 'https://workbench.leia.ovh');
-  vi.stubEnv('INTERACTION_EVENTS_ENABLED', 'true');
+  vi.stubEnv('TEST_RUNS_ENABLED', 'true');
   try {
     const sessionId = await join('production-switch@example.com', 'RCODE1');
     const data = await (await request(`/interactions/${sessionId}`)).json();
@@ -210,10 +210,10 @@ test('INTERACTION_EVENTS_ENABLED switches test runs on in production, and off an
 
     // Off wins over the pre origin.
     vi.stubEnv('FRONTEND_URL', 'https://pre.workbench.leia.ovh');
-    vi.stubEnv('INTERACTION_EVENTS_ENABLED', 'false');
+    vi.stubEnv('TEST_RUNS_ENABLED', 'false');
     expect((await (await request(`/interactions/${sessionId}`)).json()).leia).not.toHaveProperty('testRunsEnabled');
   } finally {
     vi.stubEnv('FRONTEND_URL', 'https://pre.workbench.leia.ovh');
-    vi.stubEnv('INTERACTION_EVENTS_ENABLED', '');
+    vi.stubEnv('TEST_RUNS_ENABLED', '');
   }
 });
