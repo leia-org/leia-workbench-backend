@@ -190,6 +190,8 @@ test('data usage settings remove a declined conversation and its traces at compl
   for (const sessionId of [declined, accepted]) {
     expect((await post(sessionId, 'messages', { message: 'Synthetic test message' })).status).toBe(200);
     expect(await Message.countDocuments({ session: sessionId })).toBe(2);
+    const turn = forwarded.findLast(({ path }) => path === `/api/v1/leias/${sessionId}/messages`);
+    expect(turn?.body.traceConversation).toBe(sessionId === accepted ? true : undefined);
   }
   const csv = await (await request(`/replications/${id}/conversations/csv`)).text();
   expect(csv).toContain(accepted);
