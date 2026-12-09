@@ -1,0 +1,77 @@
+type: object
+description: >
+  One student interaction event: a test run of the code editor, a copy / cut /
+  paste, leaving or returning to the page. Events are reported by the browser
+  of the student; the server derives part of `payload` and places the event on
+  its own clock (`at`). `content` (the code under test of a test run) is only
+  returned by the single-event endpoint. Clipboard events never keep the text
+  that was copied, cut or pasted: only metadata about it. Clipboard and page
+  events are only kept for students who were asked for data usage consent and
+  accepted it, and they expire (`expiresAt`, 365 days by default); test runs
+  are kept like messages.
+properties:
+  id:
+    type: string
+  session:
+    type: string
+  replication:
+    type: string
+  run:
+    type: string
+    description: Activity run of the session when the event was stored, if any.
+  stageId:
+    type: string
+  stageIndex:
+    type: integer
+  type:
+    type: string
+    enum: [test_run, clipboard_copy, clipboard_cut, clipboard_paste, page_leave, page_return]
+  source:
+    type: string
+    enum: [chat_input, code_editor, solution_editor, notes, previous_solution, page, other]
+    description: Surface of the student UI where the event happened.
+  actor:
+    type: string
+    enum: [student, leia]
+  view:
+    type: string
+    enum: [chat, edit]
+  payload:
+    type: object
+    additionalProperties: true
+    description: >
+      Light, type-specific data. test_run: language, fnName, results, error,
+      durationMs, status, passed, failed, total. clipboard_*: method, length,
+      lines, wholeLine, clipboardTypes; clipboard_paste adds origin
+      (internal | external | unknown, decided in the browser) and match (the
+      copy it comes from). Never the text. page_leave: reason. page_return: awayMs, reason, becameHidden.
+  content:
+    type: string
+    description: Code under test of a test run. Only in the single-event endpoint.
+  hasContent:
+    type: boolean
+  contentTruncated:
+    type: boolean
+  clientEventId:
+    type: string
+  clientAt:
+    type: string
+    format: date-time
+  seq:
+    type: integer
+  at:
+    type: string
+    format: date-time
+    description: When the event happened, on the server clock.
+  reportedToLeiaAt:
+    type: string
+    format: date-time
+    description: When the LEIA was told about the event (student-triggered test runs).
+  expiresAt:
+    type: string
+    format: date-time
+    description: When the event is deleted (clipboard and page events only; EVENTS_RETENTION_DAYS, 365 by default).
+  createdAt:
+    type: string
+    format: date-time
+    description: When the server received the event.

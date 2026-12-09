@@ -7,6 +7,7 @@ import logger from './utils/logger.js';
 import connectDB from './config/db.js';
 import errorHandler from './middlewares/errorHandler.js';
 import requestLogger from './middlewares/requestLogger.js';
+import { EVENTS_BODY_PATH, eventsBodyParser } from './middlewares/eventsBodyParser.js';
 import SwaggerParser from 'swagger-parser';
 import managerRoutes from './routes/v1/managerRoutes.js';
 import replicationRoutes from './routes/v1/replicationRoutes.js';
@@ -20,6 +21,7 @@ import { auth, requireAdvanced } from './middlewares/auth.js';
 import { initializeSocket } from './socket/index.js';
 import LukeService from './services/v1/LukeService.js';
 import { startConversationRemoval } from './services/v1/ConversationRemovalService.js';
+import EventService from './services/v1/EventService.js';
 
 const app = express();
 const httpServer = createServer(app);
@@ -31,6 +33,8 @@ app.use(
     credentials: true,
   })
 );
+// Before the global parser: once a body is parsed, later parsers skip it.
+app.use(EVENTS_BODY_PATH, eventsBodyParser);
 app.use(express.json());
 app.use(requestLogger);
 app.use(auth);
@@ -78,9 +82,14 @@ const startServer = async () => {
     const gracefulShutdown = () => {
       stopConversationRemoval();
       logger.info('Shutting down server...');
+      // Interaction events still waiting for their bulk write are stored
+      // before the process goes.
+      const eventsFlushed = EventService.buffer.close();
       httpServer.close(() => {
-        logger.info('Server has been shut down');
-        process.exit(0);
+        eventsFlushed.then(() => {
+          logger.info('Server has been shut down');
+          process.exit(0);
+        });
       });
 
       setTimeout(() => {

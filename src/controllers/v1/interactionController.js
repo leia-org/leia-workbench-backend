@@ -2,6 +2,8 @@ import ConversationDynamicsService from '../../services/v1/ConversationDynamicsS
 import InteractionService from '../../services/v1/InteractionService.js';
 import TestRunService from '../../services/v1/TestRunService.js';
 import { createTestRunValidator } from '../../validators/v1/testRunValidator.js';
+import EventService from '../../services/v1/EventService.js';
+import { eventBatchValidator } from '../../validators/v1/eventValidator.js';
 import {
   startSessionValidator,
   sendSessionMessageValidator,
@@ -227,6 +229,21 @@ export const getPreviousStageSubmittedSolution = async (req, res, next) => {
     const view = typeof req.query.view === 'string' ? req.query.view : undefined;
     const data = await InteractionService.getPreviousStageSubmittedSolution(sessionId, { view });
     res.json(data);
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Takes a batch of student interaction events (test runs, clipboard, page
+// presence), usually sent with navigator.sendBeacon, which never reads the
+// answer. Answers 202 as soon as the batch is accepted: test runs are already
+// stored by then, the rest is written in bulk shortly after (EventService.accept).
+// An event that cannot be taken is listed, it does not fail the batch.
+export const recordEvents = async (req, res, next) => {
+  try {
+    const batch = await eventBatchValidator.validateAsync(req.body, { stripUnknown: true });
+    const result = await EventService.accept(req.params.sessionId, batch);
+    res.status(202).json(result);
   } catch (error) {
     next(error);
   }

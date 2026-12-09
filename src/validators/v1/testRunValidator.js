@@ -1,4 +1,5 @@
 import Joi from 'joi';
+import { CLIENT_ID_PATTERN } from '../../utils/eventTypes.js';
 
 export const MAX_CODE_LENGTH = 60000;
 export const MAX_RESULTS = 200;
@@ -9,7 +10,7 @@ const shortText = Joi.string().allow('', null).max(MAX_STRING_LENGTH);
 // A test run reported by the code editor widget. Counters and status are
 // derived on the server from `results` / `error`, so they are not accepted.
 export const createTestRunValidator = Joi.object({
-  clientRunId: Joi.string().max(100),
+  clientRunId: Joi.string().pattern(CLIENT_ID_PATTERN),
   trigger: Joi.string().valid('student', 'leia').required(),
   language: Joi.string().valid('javascript', 'python').required(),
   fnName: Joi.string().allow('').max(200).default(''),

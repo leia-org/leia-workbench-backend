@@ -1,0 +1,25 @@
+type: object
+description: >
+  The batch was accepted. Test runs are stored by the time this answer is sent;
+  the other events are written in bulk within a few seconds. Events resent
+  with a clientEventId the session already has are not stored twice.
+properties:
+  accepted:
+    type: integer
+    description: Events taken (stored, queued, or recognised as duplicates).
+  rejected:
+    type: array
+    description: Events that were not taken.
+    items:
+      type: object
+      properties:
+        clientEventId:
+          type: string
+          nullable: true
+        reason:
+          type: string
+          description: >
+            validation, unknown_type, not_applicable, cap_reached,
+            session_finished, or busy (the server is holding too many events).
+        message:
+          type: string
