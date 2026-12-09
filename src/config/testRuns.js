@@ -1,6 +1,7 @@
 import { isInteractionEventsEnabled } from './features.js';
 
-// Test runs are one kind of interaction event and share its preview switch.
+// Test runs are one kind of interaction event and share its switch
+// (INTERACTION_EVENTS_ENABLED, see config/features.js).
 // Kept for the test-run specific routes until they are folded into events.
 export function isTestRunsPreviewEnabled() {
   return isInteractionEventsEnabled();

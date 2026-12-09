@@ -215,7 +215,20 @@ describe('flag de eventos de interacción', () => {
     return res;
   };
 
-  test('solo se activa con el origen de pre y sin el de producción', () => {
+  test('INTERACTION_EVENTS_ENABLED lo activa o desactiva en cualquier despliegue', () => {
+    for (const value of ['true', 'TRUE', '1', 'on', 'yes', ' true ']) {
+      expect(isInteractionEventsEnabled({ INTERACTION_EVENTS_ENABLED: value, FRONTEND_URL: 'https://workbench.leia.ovh' })).toBe(true);
+    }
+    for (const value of ['false', '0', 'off', 'no']) {
+      expect(isInteractionEventsEnabled({ INTERACTION_EVENTS_ENABLED: value, FRONTEND_URL: 'https://pre.workbench.leia.ovh' })).toBe(false);
+    }
+    // Vacío o desconocido: decide el origen, como antes.
+    expect(isInteractionEventsEnabled({ INTERACTION_EVENTS_ENABLED: '', FRONTEND_URL: 'https://pre.workbench.leia.ovh' })).toBe(true);
+    expect(isInteractionEventsEnabled({ INTERACTION_EVENTS_ENABLED: 'maybe', FRONTEND_URL: 'https://workbench.leia.ovh' })).toBe(false);
+  });
+
+  test('sin INTERACTION_EVENTS_ENABLED solo se activa con el origen de pre y sin el de producción', () => {
+    vi.stubEnv('INTERACTION_EVENTS_ENABLED', '');
     vi.stubEnv('FRONTEND_URL', 'https://pre.workbench.leia.ovh/, http://localhost:8080');
     expect(isInteractionEventsEnabled()).toBe(true);
     vi.stubEnv('FRONTEND_URL', 'https://pre.workbench.leia.ovh,https://workbench.leia.ovh');
@@ -226,6 +239,7 @@ describe('flag de eventos de interacción', () => {
   });
 
   test('las rutas responden 404 cuando está desactivado', () => {
+    vi.stubEnv('INTERACTION_EVENTS_ENABLED', '');
     vi.stubEnv('FRONTEND_URL', 'https://workbench.leia.ovh');
     const res = response();
     const next = vi.fn();
