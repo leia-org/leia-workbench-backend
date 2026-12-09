@@ -184,14 +184,14 @@ test('instructors read summaries in lists, code on demand and a CSV; students an
   expect(JSON.stringify(studentView)).not.toContain('reportedToLeiaAt');
 });
 
-test('production keeps test-run routes and student capability disabled', async () => {
+test('production offers the "Run tests" button and records the runs too', async () => {
   vi.stubEnv('FRONTEND_URL', 'https://workbench.leia.ovh');
   try {
-    const sessionId = await join('production-guard@example.com', 'RCODE1');
+    const sessionId = await join('production-runs@example.com', 'RCODE1');
     const data = await (await request(`/interactions/${sessionId}`)).json();
-    expect(data.leia).not.toHaveProperty('testRunsEnabled');
-    expect((await request(`/interactions/${sessionId}/test-runs`, 'POST', report())).status).toBe(404);
-    expect((await request(`/replications/${replication.id}/test-runs/csv?token=share-coding`)).status).toBe(404);
+    expect(data.leia.testRunsEnabled).toBe(true);
+    expect((await request(`/interactions/${sessionId}/test-runs`, 'POST', report())).status).toBeLessThan(300);
+    expect((await request(`/replications/${replication.id}/test-runs/csv?token=share-coding`)).status).toBe(200);
   } finally {
     vi.stubEnv('FRONTEND_URL', 'https://pre.workbench.leia.ovh');
   }

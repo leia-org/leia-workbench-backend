@@ -1,14 +1,11 @@
-const PRE_WORKBENCH_ORIGIN = 'https://pre.workbench.leia.ovh';
-const PRODUCTION_WORKBENCH_ORIGIN = 'https://workbench.leia.ovh';
-
+// Test runs of the code editor (the student "Run tests" button, the record of
+// each run and the note the LEIA gets about them) are on in every deployment.
+// They used to be offered only where the frontend was the pre workbench; the
+// switch stays as a function so its callers need no change.
 export function isTestRunsPreviewEnabled() {
-  const origins = (process.env.FRONTEND_URL || '').split(',').map((origin) => origin.trim().replace(/\/$/, ''));
-  return origins.includes(PRE_WORKBENCH_ORIGIN) && !origins.includes(PRODUCTION_WORKBENCH_ORIGIN);
+  return true;
 }
 
-export function requireTestRunsPreview(_req, res, next) {
-  if (!isTestRunsPreviewEnabled()) {
-    return res.status(404).json({ error: 'Test runs are unavailable' });
-  }
+export function requireTestRunsPreview(_req, _res, next) {
   return next();
 }

@@ -12,6 +12,10 @@ vi.mock('../src/repositories/v1/SessionRepository.js', () => ({
 vi.mock('../src/services/v1/InteractionService.js', () => ({
   default: { getSessionData: vi.fn() },
 }));
+// Test runs are on in every deployment, so the live list asks for them too.
+vi.mock('../src/services/v1/TestRunService.js', () => ({
+  default: { liveSummariesBySession: vi.fn(async () => new Map()) },
+}));
 
 import ReplicationRepository from '../src/repositories/v1/ReplicationRepository.js';
 import SessionRepository from '../src/repositories/v1/SessionRepository.js';
